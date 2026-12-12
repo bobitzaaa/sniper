@@ -1,0 +1,2251 @@
+--!nocheck
+--==============================================================================
+--  ADOPT ME — UNIFIED GOD FARM  (Potions + Bucks + Gingerbread + 2h Lures)
+--  Clean, zero-bloat architecture built on adoptme_farm.luau's reliability +
+--  parallel 2-lane scheduler, BabyFarm, Winter 2026 Gingerbread, Lightning
+--  Dimension 2h bait factory, Admin Abuse party_zone, and iPhone 8 6h+ RAM mode.
+--==============================================================================
+
+if not game:IsLoaded() then game.Loaded:Wait() end
+
+local G = getgenv and getgenv() or _G
+if G.__potsFarmStop then pcall(G.__potsFarmStop) end
+G.AM_RUN = (G.AM_RUN or 0) + 1
+local RUN_ID = G.AM_RUN
+G.__potsFarm = true
+
+local _setId = setthreadidentity or setidentity or (syn and syn.set_thread_identity)
+local function setId(n)
+    if _setId then pcall(_setId, n) end
+end
+setId(2)
+
+local Players      = game:GetService("Players")
+local RS           = game:GetService("ReplicatedStorage")
+local RunService   = game:GetService("RunService")
+local Lighting     = game:GetService("Lighting")
+local SoundService = game:GetService("SoundService")
+local StarterGui   = game:GetService("StarterGui")
+local HttpService  = game:GetService("HttpService")
+local GuiService   = game:GetService("GuiService")
+local Stats        = game:GetService("Stats")
+local CollSvc      = game:GetService("CollectionService")
+local LP           = Players.LocalPlayer
+assert(game.PlaceId == 920587237, "Join Adopt Me (920587237) first")
+
+-- ============================================================================
+--  CONFIG  (compatible with phonemanager/farm.json & getgenv().ADOPTME_CONFIG)
+-- ============================================================================
+local CONFIG = {
+    -- Performance / iPhone 8 2-tab 6h+ RAM optimizer
+    lean          = true,
+    aggressiveRAM = true,     -- Terrain:Clear, texture/sound/GUI strip, HouseExteriors & 89k VFX leak kill
+    voidIdle      = true,     -- park on 300x300 void platform when idle so StreamingEnabled evicts map chunks
+    disable3D     = false,    -- KEEP FALSE: Set3dRenderingEnabled(false) leaks +100-150 MB/min Internal RAM; Void Camera stays flat
+    idleFps       = 3,        -- hard-locked 3 FPS everywhere (near-0% GPU)
+    activeFps     = 3,        -- hard-locked 3 FPS (no bursts)
+    streamRadius  = 64,       -- clamps StreamingTargetRadius (expands to 300 only during rinkSweep)
+    cleanOthers   = true,     -- strip other players' avatars & pets (via PetEntityManager)
+    showUI        = true,     -- sleek dark status card in gethui() (RightControl toggles; set false for headless iPhone 8)
+    uiRefresh     = 2.0,      -- s between dirty-checked overlay redraws
+    logToConsole  = false,    -- keep false for AFK runs (prevents LogService RAM growth)
+    logMaxBytes   = 262144,   -- rotate pots_log.txt at 256 KB
+
+    -- Farming
+    babyFarm      = true,     -- join Babies for extra Bucks (+7k-10k/day)
+    maxPets       = 1,        -- 1 pet (set 2 only if account owns Pet Handler Pro gamepass)
+    spendBucks    = false,    -- false = never spends Bucks on expensive items (like -1500 kiosk gifts)
+    autoBuyFood   = true,     -- FREE pizza/teachers_apple (0 Bucks), 1-Buck 8-use water (0.125/need), FREE healing_apple (0 Bucks)
+    buyPreferred  = false,    -- false = only use preferred items already owned for free 3x bonus; true = buy <=100 Buck preferred items
+    autoDailies   = true,     -- auto-claim Dailies, Tab Rewards, Playtime Payouts, Star Rewards, Advent Calendar
+
+    -- Winter 2026 Gingerbread
+    winter2026 = {
+        gingerbread  = true,  -- zero-enter_smooth 160-spot Ice Rink sweep every 10-min cycle
+        autoIceRace  = true,  -- one-time Ice Skating Race bonus
+        autoAdvent   = true,  -- daily Advent Calendar reward
+        microMoments = true,  -- zero-3D-scene MicroMomentNet.Ack("ready") -> +500 GB each
+        gifting = {
+            enabled       = true,   -- give free wrapped gifts in server
+            buyKioskGifts = false,  -- off: never spend -1500 Bucks/day
+            keepBucks     = 200,
+            recipients    = {},     -- {} = anyone in server
+        },
+    },
+
+    -- Lightning Dimension 2026 (2-hour Lure baits = 12.5% Age-Up Potion chance every 2h!)
+    lightningDimension = {
+        enabled  = true,
+        baitKey  = "cookie",  -- "cookie" (Storm Chip Cookie) | "cake" (Cyclone Sponge)
+        maxBaits = 3,         -- keep up to N baits stocked (0 = unlimited)
+    },
+    lureBaitId = "lightning_dimension_2026_cookie_bait",
+}
+
+-- Optional PhoneManager & getgenv overrides
+do
+    local okPM, pm = pcall(function()
+        return isfile and isfile("phonemanager/farm.json") and HttpService:JSONDecode(readfile("phonemanager/farm.json"))
+    end)
+    if okPM and type(pm) == "table" then
+        if pm.ADOPTME_LEAN ~= nil then CONFIG.lean = pm.ADOPTME_LEAN == true end
+        if pm.ADOPTME_RENDER ~= nil then CONFIG.disable3D = (pm.ADOPTME_RENDER == false) and CONFIG.disable3D end
+    end
+    if type(G.ADOPTME_CONFIG) == "table" then
+        for k, v in pairs(G.ADOPTME_CONFIG) do CONFIG[k] = v end
+    end
+    CONFIG.idleFps = 3
+    CONFIG.activeFps = 3
+end
+
+-- ============================================================================
+--  CORE RUNTIME, LOGGING, THREAD & CONNECTION MANAGEMENT
+-- ============================================================================
+local running = true
+local managedThreads, managedConns = {}, {}
+local function alive() return running and G.AM_RUN == RUN_ID end
+
+local function trackConn(c)
+    if c then managedConns[#managedConns + 1] = c end
+    return c
+end
+local function disconnectConn(c)
+    if not c then return end
+    if type(c) == "function" then pcall(c)
+    elseif type(c) == "table" or typeof(c) == "RBXScriptConnection" then
+        pcall(function() if c.Disconnect then c:Disconnect() elseif c.disconnect then c:disconnect() end end)
+    end
+end
+local function spawnManaged(fn)
+    local co = task.spawn(function()
+        local me = coroutine.running()
+        managedThreads[me] = true
+        pcall(fn)
+        managedThreads[me] = nil
+    end)
+    return co
+end
+local function cancelManaged(co)
+    if co then
+        managedThreads[co] = nil
+        pcall(task.cancel, co)
+    end
+end
+
+local function asGame(fn, ...)
+    setId(2)
+    local r = table.pack(pcall(fn, ...))
+    setId(8)
+    return table.unpack(r, 1, r.n)
+end
+
+local function withTimeout(sec, fn, ...)
+    local args = table.pack(...)
+    local done, ok, a, b = false, false, nil, nil
+    local co = spawnManaged(function()
+        setId(2)
+        ok, a, b = pcall(fn, table.unpack(args, 1, args.n))
+        setId(8)
+        done = true
+    end)
+    local t0 = os.clock()
+    while not done and alive() and os.clock() - t0 < sec do task.wait(0.1) end
+    if not done then
+        cancelManaged(co)
+        return false, "timed out after " .. sec .. "s"
+    end
+    return ok, a, b
+end
+
+local LOG_FILE = "pots_log.txt"
+local logBytes = 0
+if isfile and readfile then
+    pcall(function() if isfile(LOG_FILE) then logBytes = #(readfile(LOG_FILE) or "") end end)
+end
+local M = {
+    started = os.time(),
+    done = 0,
+    petDone = 0,
+    babyDone = 0,
+    failed = 0,
+    byKind = {},
+    status = "starting",
+    lureState = "checking...",
+    lastLine = "starting",
+    progressAt = os.clock(),
+    fail = nil,
+}
+G.AM = M
+
+local function log(tag, fmt, ...)
+    local msg = (select("#", ...) > 0) and fmt:format(...) or tostring(fmt)
+    M.lastLine = msg
+    local line = ("%s [pots:%s] %s\n"):format(os.date("%H:%M:%S"), tag, msg)
+    if CONFIG.logToConsole then print(line:sub(1, -2)) end
+    if appendfile or writefile then
+        logBytes += #line
+        if CONFIG.logMaxBytes and logBytes > CONFIG.logMaxBytes and writefile then
+            pcall(writefile, LOG_FILE, line)
+            logBytes = #line
+        elseif appendfile then
+            pcall(appendfile, LOG_FILE, line)
+        end
+    end
+end
+
+-- ============================================================================
+--  GAME MODULES
+-- ============================================================================
+local Fsys = require(RS:WaitForChild("Fsys")).load
+local R, CD, UI, IM = Fsys("RouterClient"), Fsys("ClientData"), Fsys("UIManager"), Fsys("InteriorsM")
+local InvDB   = Fsys("InventoryDB")
+local ToolMgr = Fsys("ClientToolManager")
+local AilDir  = RS.new.modules.Ailments
+local AilClient = require(AilDir.AilmentsClient)
+local AFH       = require(AilDir.Helpers.AilmentsFurnitureHelper)
+local MysteryH  = require(AilDir.Helpers.MysteryHelper)
+local okUH, UseHelper = asGame(require, AilDir.Helpers.UseItemHelper)
+setId(8)
+
+-- ============================================================================
+--  iPHONE 8 ULTRA-LOW-RAM OPTIMIZER  (self-contained closure)
+-- ============================================================================
+local Opt = (function()
+    local O = { baseFps = CONFIG.idleFps, baseStream = CONFIG.streamRadius, voidPaused = false, conns = {}, disabled = {}, saved = {} }
+    local skyRot = CFrame.Angles(math.rad(89.5), 0, 0)
+    local LEAK_VFX = { CaptureEffectTemplate = true, BucksPickup = true, XPPickup = true, GingerbreadPickup = true }
+    local KEEP_GUIS = { FocusPetApp = true, InteractionsApp = true, ToolApp = true, TransitionsApp = true, AdoptMeFarm = true }
+    local PURGE_KEEP = {
+        Winter2026IceSkating = true, GingerbreadMarkers = true, GingerbreadPile = true,
+        GingerbreadCollectionNavPart = true, Areas = true, Blockers = true,
+        MicroMoments = true, Event = true, Doors = true, MainDoor = true,
+        WorkingParts = true, TouchToEnter = true, SpecialParts = true,
+    }
+
+    local function hasKeepDesc(inst)
+        if PURGE_KEEP[inst.Name] then return true end
+        return inst:FindFirstChild("Doors", true) ~= nil
+            or inst:FindFirstChild("MainDoor", true) ~= nil
+            or inst:FindFirstChild("Winter2026IceSkating", true) ~= nil
+            or inst:FindFirstChild("GingerbreadMarkers", true) ~= nil
+            or inst:FindFirstChild("MicroMoments", true) ~= nil
+    end
+
+    local function skyCf()
+        local c = LP.Character
+        local h = c and c:FindFirstChild("HumanoidRootPart")
+        local p = h and (h.Position + Vector3.new(0, 12, 0)) or Vector3.new(0, 500, 0)
+        return CFrame.new(p) * skyRot
+    end
+
+    function O.setFps()
+        setId(8)
+        if typeof(setfpscap) == "function" then pcall(setfpscap, 3) end
+        pcall(function() settings().Rendering.FramerateCap = 3 end)
+    end
+    function O.restoreFps() O.setFps() end
+
+    function O.setStream(radius)
+        if radius and typeof(sethiddenproperty) == "function" then
+            setId(8)
+            pcall(sethiddenproperty, workspace, "StreamingTargetRadius", radius)
+        end
+    end
+    function O.restoreStream() O.setStream(O.baseStream) end
+
+    function O.pauseVoidCam(paused)
+        O.voidPaused = paused == true
+        local cam = workspace.CurrentCamera
+        if not cam then return end
+        if not paused and not CONFIG.disable3D then
+            pcall(function() cam.CameraType = Enum.CameraType.Scriptable; cam.FieldOfView = 1; cam.CFrame = skyCf() end)
+        elseif paused then
+            pcall(function() cam.CameraType = Enum.CameraType.Custom; cam.FieldOfView = 70 end)
+        end
+    end
+
+    function O.apply()
+        if not CONFIG.lean then return "off" end
+        setId(8)
+        local aggr = CONFIG.aggressiveRAM ~= false
+        O.setFps(O.baseFps)
+
+        -- Engine quality floor + FFlags
+        pcall(function()
+            local s = settings().Rendering
+            s.QualityLevel = Enum.QualityLevel.Level01
+            s.MeshPartDetailLevel = Enum.MeshPartDetailLevel.Level01
+            s.EagerBulkExecution = false
+        end)
+        if typeof(setfflag) == "function" then
+            pcall(setfflag, "DebugFRMQualityLevelOverride", "1")
+            pcall(setfflag, "CSGLevelOfDetailSwitchingDistance", "0")
+        end
+
+        -- Streaming clamp + Opportunistic eviction
+        if typeof(sethiddenproperty) == "function" then
+            pcall(sethiddenproperty, workspace, "StreamingMinRadius", math.min(64, O.baseStream))
+            pcall(sethiddenproperty, workspace, "StreamingTargetRadius", O.baseStream)
+            pcall(sethiddenproperty, workspace, "StreamOutBehavior", Enum.StreamOutBehavior.Opportunistic)
+            pcall(sethiddenproperty, workspace, "MeshPartHeadsAndAccessories", Enum.MeshPartHeadsAndAccessories.Disabled)
+            pcall(sethiddenproperty, Lighting, "Technology", Enum.Technology.Compatibility)
+        end
+
+        -- Lighting & Terrain
+        pcall(function()
+            Lighting.GlobalShadows = false
+            Lighting.Brightness = 0
+            Lighting.EnvironmentDiffuseScale = 0
+            Lighting.EnvironmentSpecularScale = 0
+            Lighting.FogEnd = 1e6
+        end)
+        local function killLightFx(fx)
+            if fx:IsA("Sky") or fx:IsA("Atmosphere") or fx:IsA("Clouds") or fx:IsA("PostEffect") then
+                if aggr then pcall(function() fx:Destroy() end)
+                elseif fx:IsA("PostEffect") then pcall(function() fx.Enabled = false end) end
+            end
+        end
+        for _, fx in ipairs(Lighting:GetChildren()) do killLightFx(fx) end
+        O.conns[#O.conns + 1] = Lighting.ChildAdded:Connect(function(fx) task.defer(killLightFx, fx) end)
+
+        local t = workspace:FindFirstChildOfClass("Terrain")
+        if t then
+            if typeof(sethiddenproperty) == "function" then pcall(sethiddenproperty, t, "Decoration", false) end
+            pcall(function() t.WaterWaveSize = 0; t.WaterWaveSpeed = 0; t.WaterReflectance = 0; t.WaterTransparency = 0 end)
+            if aggr then pcall(function() t:Clear() end) end
+        end
+
+        -- Audio mute + sound destruction
+        pcall(function() UserSettings():GetService("UserGameSettings").MasterVolume = 0 end)
+        if aggr then
+            for _, s in ipairs(SoundService:GetDescendants()) do
+                if s:IsA("Sound") then pcall(function() s:Destroy() end) end
+            end
+            O.conns[#O.conns + 1] = SoundService.DescendantAdded:Connect(function(s)
+                if s:IsA("Sound") then task.defer(function() pcall(function() s:Destroy() end) end) end
+            end)
+        end
+
+        -- CoreGui + PlayerGui strip
+        pcall(StarterGui.SetCoreGuiEnabled, StarterGui, Enum.CoreGuiType.All, false)
+        pcall(StarterGui.SetCore, StarterGui, "TopbarEnabled", false)
+        if aggr then
+            local cg = game:GetService("CoreGui")
+            for _, cname in ipairs({ "TopBarApp", "ExperienceChat", "InGameFullscreenTitleBarScreen", "ShortcutBar", "ScreenshotsCarousel", "CaptureManager", "CaptureOverlay", "HeadsetDisconnectedDialog", "TeleportEffectGui", "ToastNotification", "AppChat" }) do
+                local inst = cg:FindFirstChild(cname)
+                if inst then pcall(function() inst:Destroy() end) end
+            end
+        end
+        local uiHidden = 0
+        local pg = LP:FindFirstChild("PlayerGui")
+        if pg then
+            local function stripGui(g)
+                if (g:IsA("ScreenGui") or g:IsA("BillboardGui")) and not KEEP_GUIS[g.Name] then
+                    if g.Enabled then pcall(function() g.Enabled = false end); uiHidden += 1 end
+                    if aggr then pcall(function() g:ClearAllChildren() end) end
+                end
+            end
+            for _, g in ipairs(pg:GetChildren()) do stripGui(g) end
+            O.conns[#O.conns + 1] = pg.ChildAdded:Connect(stripGui)
+        end
+
+        -- World VFX, Texture & Sound strip
+        local function stripDesc(d)
+            local cn = d.ClassName
+            if cn == "ParticleEmitter" or cn == "Trail" or cn == "Beam" or cn == "Smoke" or cn == "Fire" or cn == "Sparkles" or cn == "Highlight" then
+                if aggr then pcall(function() d:Destroy() end) else pcall(function() d.Enabled = false end) end
+            elseif cn == "PointLight" or cn == "SpotLight" or cn == "SurfaceLight" or cn == "BillboardGui" or cn == "SurfaceGui" then
+                pcall(function() d.Enabled = false end)
+            elseif cn == "Decal" or cn == "Texture" or cn == "SurfaceAppearance" then
+                if aggr then pcall(function() d:Destroy() end) end
+            elseif cn == "Sound" then
+                if aggr then pcall(function() d:Stop(); d.SoundId = ""; d:Destroy() end) else pcall(function() d.Volume = 0; if d.IsPlaying then d:Stop() end end) end
+            elseif cn == "MeshPart" then
+                pcall(function() d.CastShadow = false; if aggr and d.TextureID ~= "" then d.TextureID = "" end end)
+            elseif cn == "SpecialMesh" then
+                if aggr then pcall(function() if d.TextureId ~= "" then d.TextureId = "" end end) end
+            elseif cn == "Part" or cn == "BasePart" or cn == "UnionOperation" then
+                pcall(function() d.CastShadow = false end)
+            end
+        end
+        for _, d in ipairs(workspace:GetDescendants()) do stripDesc(d) end
+        O.conns[#O.conns + 1] = workspace.DescendantAdded:Connect(stripDesc)
+
+        -- Kill 89k CaptureEffectTemplate VFX leak + purge HouseExteriors / decorative interiors
+        local purged = 0
+        for _, c in ipairs(workspace:GetChildren()) do
+            if LEAK_VFX[c.Name] then pcall(function() c:Destroy() end); purged += 1 end
+        end
+        O.conns[#O.conns + 1] = workspace.ChildAdded:Connect(function(c)
+            if LEAK_VFX[c.Name] then task.defer(function() pcall(function() c:Destroy() end) end) end
+        end)
+
+        if aggr then
+            local he = workspace:FindFirstChild("HouseExteriors")
+            if he then
+                for _, c in ipairs(he:GetChildren()) do
+                    if c.Name ~= LP.Name then pcall(function() c:Destroy() end); purged += 1 end
+                end
+                O.conns[#O.conns + 1] = he.ChildAdded:Connect(function(c)
+                    if c.Name ~= LP.Name then task.defer(function() pcall(function() c:Destroy() end) end) end
+                end)
+            end
+            local seats = workspace:FindFirstChild("ServerSidedMapSeats")
+            if seats then pcall(function() seats:Destroy() end); purged += 1 end
+            local is = workspace:FindFirstChild("InteriorsStreamed")
+            if is then
+                local function purgeFolder(folder)
+                    if folder.Name == "MainMap!Winter26" or folder.Name == "Neighborhood!Winter26" then
+                        for _, child in ipairs(folder:GetChildren()) do
+                            for _, sub in ipairs(child:GetChildren()) do
+                                if not hasKeepDesc(sub) then pcall(function() sub:Destroy() end); purged += 1 end
+                            end
+                        end
+                    elseif folder.Name ~= "Hospital" then
+                        for _, child in ipairs(folder:GetChildren()) do
+                            if not hasKeepDesc(child) then pcall(function() child:Destroy() end); purged += 1 end
+                        end
+                    end
+                end
+                for _, folder in ipairs(is:GetChildren()) do purgeFolder(folder) end
+                O.conns[#O.conns + 1] = is.ChildAdded:Connect(function(f) task.delay(2, function() pcall(purgeFolder, f) end) end)
+            end
+
+            -- Purge decorative StaticMap folders (keep Campsite, Beach, TeleportLocations, Park.AilmentTarget, KeepOnFallenParts)
+            local sm = workspace:FindFirstChild("StaticMap")
+            if sm then
+                for _, n in ipairs({ "Balloon", "LeafPiles", "RainPuddles", "Snowmen", "FireHydrants", "BalloonFight", "debug_minigame_minigame_state" }) do
+                    local c = sm:FindFirstChild(n)
+                    if c then pcall(function() c:Destroy() end); purged += 1 end
+                end
+                local pk = sm:FindFirstChild("Park")
+                if pk then
+                    for _, c in ipairs(pk:GetChildren()) do
+                        if c.Name ~= "AilmentTarget" then pcall(function() c:Destroy() end); purged += 1 end
+                    end
+                end
+            end
+
+            -- Delete 26k+ dead past-event & unused minigame 3D models in RS.Resources (KEEP Winter2026, MicroMoments, IceSkatingRacing, Lightning)
+            local RS_DELETE = {
+                "CRYPT_PIECES", "Hauntlet", "OpeningShowFloats", "CursedMirror", "PetPenPlots",
+                "ThreeDFontFolders", "ProphuntPropCandidates", "Spotlight", "Summerfest2025",
+                "Winter2026PetPenTree", "WildlifeTour", "StrawberryBatDragonNest", "TradeHubBalloon",
+                "WherebearMinigame", "Dummy", "UGCDummyTemplate", "HatchAnimations", "Halloween2025",
+                "PetVisualEffects", "Journey", "Meteor", "OxBoxRig", "MegaNeonVFXAssets",
+                "GiftDropperCopter", "NeonVFXAssets", "Winter2023HareBoxRig", "Particles",
+                "Springfest2025", "Halloween2023ScarecrowBoxRig", "Halloween2025SpiderBoxRig",
+                "UI_Resources", "CountSlothula", "MannequinBase", "Taxi", "Effects",
+                "Capuchin2024PremiumBoxRig", "Capuchin2024StandardBoxRig", "Halloween2024ChickBoxRig",
+                "Gibbon2025PremiumBoxRig", "Halloween2022WolfBoxRig",
+            }
+            local resF = RS:FindFirstChild("Resources")
+            if resF then
+                for _, name in ipairs(RS_DELETE) do
+                    local c = resF:FindFirstChild(name)
+                    if c then pcall(function() c:Destroy() end); purged += 1 end
+                end
+                for _, d in ipairs(resF:GetDescendants()) do
+                    local cn = d.ClassName
+                    if cn == "MeshPart" then pcall(function() d.TextureID = "" end)
+                    elseif cn == "SpecialMesh" then pcall(function() d.TextureId = "" end)
+                    elseif cn == "Decal" or cn == "Texture" or cn == "SurfaceAppearance" or cn == "ParticleEmitter" then pcall(function() d:Destroy() end)
+                    elseif cn == "Sound" then pcall(function() d.SoundId = "" end) end
+                end
+            end
+            local ef = RS:FindFirstChild("EggFolder")
+            if ef then pcall(function() ef:ClearAllChildren() end); purged += 1 end
+            -- Unload SoundIds without destroying RS.Sounds instances (zero nil-index risk)
+            local rsSnd = RS:FindFirstChild("Sounds")
+            if rsSnd then
+                for _, d in ipairs(rsSnd:GetDescendants()) do
+                    if d:IsA("Sound") and d.SoundId ~= "" then pcall(function() d.SoundId = "" end) end
+                end
+            end
+        end
+
+        -- Disable useless per-frame telemetry, camera, audio & visual loops (stops 6h LuaHeap drift!)
+        local KILL_LOOPS = {
+            "TooltipHover", "BillboardRunner", "ClientPlayerPerformanceLog", "ClientFramerateLog",
+            "PeopleInsideCountApp", "RbxCharacterSounds", "VehicleCamera", "CameraInput",
+            "InteriorNavigator", "AnimationScale",
+        }
+        local rsTrim = 0
+        if typeof(getconnections) == "function" then
+            if debug and debug.info then
+                for _, sig in ipairs({ RunService.RenderStepped, RunService.Heartbeat, RunService.Stepped }) do
+                    local okC, conns = pcall(getconnections, sig)
+                    for _, c in ipairs(okC and conns or {}) do
+                        if c.Enabled and c.LuaConnection and c.Function then
+                            local okI, src = pcall(debug.info, c.Function, "s")
+                            src = okI and tostring(src) or ""
+                            for _, pat in ipairs(KILL_LOOPS) do
+                                if src:find(pat, 1, true) then
+                                    if pcall(function() c:Disable() end) then O.disabled[#O.disabled + 1] = c; rsTrim += 1 end
+                                    break
+                                end
+                            end
+                        end
+                    end
+                end
+            end
+            local okId, iconns = pcall(getconnections, LP.Idled)
+            for _, c in ipairs(okId and iconns or {}) do
+                if c.Enabled and pcall(function() c:Disable() end) then O.disabled[#O.disabled + 1] = c end
+            end
+        end
+        O.conns[#O.conns + 1] = LP.Idled:Connect(function()
+            pcall(function()
+                local vu = game:GetService("VirtualUser")
+                vu:CaptureController(); vu:ClickButton2(Vector2.zero)
+            end)
+        end)
+
+        -- Void Camera (3D ON = flat Internal RAM, near-0% GPU) OR 3D-off if explicitly opted in
+        local renderMode
+        if CONFIG.disable3D then
+            pcall(function() RunService:Set3dRenderingEnabled(false) end)
+            renderMode = "3D-off"
+        else
+            pcall(function() RunService:Set3dRenderingEnabled(true) end)
+            O.pauseVoidCam(false)
+            O.conns[#O.conns + 1] = RunService.RenderStepped:Connect(function()
+                if O.voidPaused then return end
+                local cam = workspace.CurrentCamera
+                if cam then
+                    if cam.CameraType ~= Enum.CameraType.Scriptable then cam.CameraType = Enum.CameraType.Scriptable end
+                    if cam.FieldOfView ~= 1 then cam.FieldOfView = 1 end
+                    cam.CFrame = skyCf()
+                end
+            end)
+            renderMode = "voidCam"
+        end
+
+        pcall(collectgarbage, "collect")
+        return string.format("god (%s fps=%d stream=%d ui-%d purge-%d rs-%d)", renderMode, O.baseFps, O.baseStream, uiHidden, purged, rsTrim)
+    end
+
+    function O.revert()
+        setId(8)
+        for _, c in ipairs(O.conns) do disconnectConn(c) end
+        table.clear(O.conns)
+        for _, c in ipairs(O.disabled) do pcall(function() c:Enable() end) end
+        table.clear(O.disabled)
+        if typeof(setfpscap) == "function" then pcall(setfpscap, 60) end
+        pcall(function() RunService:Set3dRenderingEnabled(true) end)
+        O.pauseVoidCam(true)
+        pcall(StarterGui.SetCoreGuiEnabled, StarterGui, Enum.CoreGuiType.All, true)
+    end
+
+    return O
+end)()
+
+-- Clean other players' characters & pets (via PetEntityManager) to save CPU & RAM
+if CONFIG.cleanOthers then
+    local function cleanOtherChar(c)
+        if alive() and c and c ~= LP.Character and c.Name ~= LP.Name then
+            pcall(function() c:Destroy() end)
+        end
+    end
+    local pc = workspace:FindFirstChild("PlayerCharacters")
+    if pc then
+        for _, c in ipairs(pc:GetChildren()) do cleanOtherChar(c) end
+        trackConn(pc.ChildAdded:Connect(cleanOtherChar))
+    end
+    trackConn(workspace.ChildAdded:Connect(function(ch)
+        if alive() and ch.Name == "PlayerCharacters" then
+            for _, c in ipairs(ch:GetChildren()) do cleanOtherChar(c) end
+            trackConn(ch.ChildAdded:Connect(cleanOtherChar))
+        end
+    end))
+    spawnManaged(function()
+        local okPEM, PEM = pcall(Fsys, "PetEntityManager")
+        while alive() do
+            task.wait(10)
+            pcall(function()
+                local mine, n = {}, 0
+                for _, w in pairs(CD.get("pet_char_wrappers") or {}) do
+                    if type(w) == "table" and w.char then mine[w.char] = true; n += 1 end
+                end
+                if n == 0 then return end
+                local pf = workspace:FindFirstChild("Pets")
+                if not pf then return end
+                for _, pet in ipairs(pf:GetChildren()) do
+                    if not mine[pet] then
+                        if okPEM and PEM and PEM.remove_pet_entity_by_char then pcall(PEM.remove_pet_entity_by_char, pet) end
+                        pcall(function() pet:Destroy() end)
+                    end
+                end
+            end)
+        end
+    end)
+end
+
+-- ============================================================================
+--  PLATFORMS, ZERO-DOWNLOAD LOCATIONS & HOUSE FURNITURE CACHE
+-- ============================================================================
+local VOID_POS     = Vector3.new(-12000, 7000, 0)
+local CAMP_STATIC  = Vector3.new(-18.44, 33.79, -1046.01)
+local BEACH_STATIC = Vector3.new(-670.98, 34.04, -1413.08)
+local PARK_STATIC  = Vector3.new(35.11, 27.42, -1513.34)
+local RINK_POS     = Vector3.new(-250, 34, -1538)
+local serverLoc    = nil
+
+local function hrp()
+    local c = LP.Character
+    return c and c:FindFirstChild("HumanoidRootPart")
+end
+
+local function setServerLoc(dest, owner, sub)
+    local ok = asGame(function() R.get("LocationAPI/SetLocation"):FireServer(dest, owner, sub) end)
+    if ok then serverLoc = dest end
+    return ok
+end
+
+local function where()
+    local l = IM.get_current_location()
+    return type(l) == "table" and l.destination_id or l
+end
+
+local function ensurePlatform(name, p, sz)
+    local plat = workspace:FindFirstChild(name)
+    if not plat or not plat:IsA("BasePart") then
+        plat = Instance.new("Part")
+        plat.Name = name
+        plat.Anchored = true
+        plat.CanCollide = true
+        plat.Transparency = 1
+        plat.CastShadow = false
+        plat.Size = sz or Vector3.new(300, 2, 300)
+        plat.Position = p
+        plat.Parent = workspace
+    elseif (plat.Position - p).Magnitude > 1 then
+        plat.Position = p
+    end
+    return plat
+end
+
+local function parkOnPlatform(name, p, sz)
+    ensurePlatform(name, p, sz)
+    local r = hrp()
+    if not r then return false end
+    local t0 = os.clock()
+    while r.Anchored and os.clock() - t0 < 8 do task.wait(0.2) end
+    r.Anchored = false
+    r.AssemblyLinearVelocity = Vector3.zero
+    r.CFrame = CFrame.new(p + Vector3.new(0, 4, 0))
+    local idx = 0
+    for _, w in pairs(CD.get("pet_char_wrappers") or {}) do
+        local pr = type(w) == "table" and w.char and w.char:FindFirstChild("HumanoidRootPart")
+        if pr and pr.Parent then
+            idx += 1
+            pcall(function()
+                pr.Anchored = false
+                pr.AssemblyLinearVelocity = Vector3.zero
+                pr.CFrame = CFrame.new(p + Vector3.new(3 * idx, 4, 0))
+            end)
+        end
+    end
+    return true
+end
+
+local function goTo(dest, opts, force)
+    if where() == dest and not force then
+        if serverLoc ~= nil and serverLoc ~= dest then
+            setServerLoc(dest, opts and opts.house_owner or nil, dest == "MainMap" and "Winter26" or nil)
+        end
+        return true
+    end
+    Opt.setFps(CONFIG.activeFps)
+    local co = spawnManaged(function() asGame(IM.enter, dest, "MainDoor", opts or {}) end)
+    local t0 = os.clock()
+    repeat task.wait(0.4) until not alive() or (not IM.entering and where() == dest) or os.clock() - t0 > 25
+    if not alive() or where() ~= dest then
+        cancelManaged(co)
+        Opt.restoreFps()
+        return false
+    end
+    serverLoc = dest
+    task.wait(0.6)
+    Opt.restoreFps()
+    return where() == dest
+end
+
+-- Persisted house furniture cache (works from anywhere via HousingAPI/ActivateFurniture!)
+local houseFurnCache, houseFurnCachedAt = {}, 0
+local furnInUse = {}
+local FURN_FALLBACK = {
+    { "dirty",   7,  { "shower" },                               false },
+    { "dirty",   15, { "bath", "tub" },                          false },
+    { "sleepy",  15, { "bed", "crib", "hammock", "sleepingbag" }, false },
+    { "toilet",  7,  { "toilet", "litter", "potty", "hydrant" }, false },
+    { "thirsty", 7,  { "water" },                                true  },
+    { "hungry",  7,  { "food", "feeder" },                       true  },
+    { "bored",   20, { "piano" },                                false },
+}
+
+-- Session-scoped house furniture cache (f-N IDs are re-indexed per server JobId!)
+local function furnCacheIO(saveTbl)
+    if saveTbl then
+        G.__potsFurnCache = saveTbl
+        G.__potsFurnCacheJob = game.JobId
+        return true
+    end
+    if G.__potsFurnCacheJob == game.JobId and type(G.__potsFurnCache) == "table" and next(G.__potsFurnCache) ~= nil then
+        houseFurnCache, houseFurnCachedAt = G.__potsFurnCache, os.clock()
+        log("furn", "loaded house furniture cache for this server")
+        return true
+    end
+    return false
+end
+
+local function scanHouseFurnCache()
+    local hi = CD.get("house_interior")
+    if type(hi) ~= "table" or hi.player ~= LP or type(hi.furniture) ~= "table" then
+        asGame(function()
+            local unsub = R.get("HousingAPI/UnsubscribeFromHouse")
+            if unsub then
+                pcall(function()
+                    if unsub:IsA("RemoteFunction") then unsub:InvokeServer(LP) else unsub:FireServer(LP) end
+                end)
+            end
+            task.wait(0.25)
+            R.get("HousingAPI/SubscribeToHouse"):FireServer(LP)
+        end)
+        local t0 = os.clock()
+        repeat
+            task.wait(0.25)
+            hi = CD.get("house_interior")
+        until not alive() or (type(hi) == "table" and hi.player == LP and type(hi.furniture) == "table") or os.clock() - t0 > 5
+    end
+    if type(hi) ~= "table" or hi.player ~= LP or type(hi.furniture) ~= "table" then
+        return false
+    end
+    local modelByU, ubByU, cfByU = {}, {}, {}
+    local tM = os.clock()
+    repeat
+        pcall(function()
+            for _, m in pairs(Fsys("FurnitureModelTracker").get_furniture_models_list() or {}) do
+                if typeof(m) == "Instance" and m:IsA("Model") then
+                    local u = tostring(m:GetAttribute("furniture_unique") or m.Name)
+                    modelByU[u] = m
+                    local ub = m:FindFirstChild("UseBlocks")
+                    local first = ub and ub:GetChildren()[1]
+                    if first then
+                        ubByU[u] = first.Name
+                        if first:IsA("BasePart") then
+                            cfByU[u] = first.CFrame * CFrame.new(0, first.Size.Y / 2, 0)
+                        end
+                    end
+                end
+            end
+        end)
+        if next(ubByU) ~= nil then break end
+        task.wait(0.25)
+    until not alive() or os.clock() - tM > 2.5
+    local cache, total = {}, 0
+    local function add(need, u, fk, dur, petOk, babyOk)
+        cache[need] = cache[need] or {}
+        cache[need][#cache[need] + 1] = {
+            unique = u, id = fk, useBlock = ubByU[u] or "UseBlock", cframe = cfByU[u],
+            duration = dur, petValid = petOk, babyValid = babyOk,
+        }
+        total += 1
+    end
+    for unique, fd in pairs(hi.furniture) do
+        local uStr, fk = tostring(unique), type(fd) == "table" and fd.id
+        if type(fk) == "string" then
+            local matched = false
+            local okB, behaviors = asGame(AFH.get_behaviors_from_kind, fk, modelByU[uStr])
+            for _, b in ipairs(okB and type(behaviors) == "table" and behaviors or {}) do
+                if type(b) == "table" and type(b.ailment_to_boost) == "table" and type(b.ailment_to_boost[1]) == "string" then
+                    local need, dur = b.ailment_to_boost[1], tonumber(b.ailment_to_boost[2]) or 15
+                    local petOk, babyOk = true, true
+                    if type(b.team_whitelist) == "table" then
+                        petOk, babyOk = false, false
+                        for _, team in pairs(b.team_whitelist) do
+                            if team == "Pets" then petOk = true
+                            elseif team == "Babies" or team == "Parents" then babyOk = true end
+                        end
+                    end
+                    if need == "hungry" or need == "thirsty" then babyOk = false end
+                    add(need, uStr, fk, dur, petOk, babyOk)
+                    matched = true
+                end
+            end
+            if not matched then
+                local low = string.lower(fk)
+                for _, rule in ipairs(FURN_FALLBACK) do
+                    for _, kw in ipairs(rule[3]) do
+                        if low:find(kw, 1, true) then add(rule[1], uStr, fk, rule[2], true, not rule[4]); break end
+                    end
+                end
+            end
+        end
+    end
+    for _, arr in pairs(cache) do table.sort(arr, function(a, b) return a.duration < b.duration end) end
+    if total > 0 then
+        houseFurnCache, houseFurnCachedAt = cache, os.clock()
+        furnCacheIO(cache)
+        -- Free 1,500+ client-side house 3D meshes now that unique/useBlock/cframe are cached (ActivateFurniture still works remotely!)
+        if CONFIG.lean and CONFIG.aggressiveRAM ~= false then
+            local hiF = workspace:FindFirstChild("HouseInteriors")
+            if hiF then
+                local ff = hiF:FindFirstChild("furniture")
+                if ff then pcall(function() ff:ClearAllChildren() end) end
+                local bp = hiF:FindFirstChild("blueprint")
+                if bp then pcall(function() bp:ClearAllChildren() end) end
+            end
+        end
+        local s = {}
+        for k, arr in pairs(cache) do s[#s + 1] = k .. "=" .. arr[1].id .. "(" .. arr[1].duration .. "s)" end
+        table.sort(s)
+        log("furn", "cached %d house slots: %s", total, table.concat(s, ", "))
+        return true
+    end
+    return false
+end
+
+-- ============================================================================
+--  INVENTORY, TARGETS, PET SELECTION & FOOD/PREFERRED HELPERS
+-- ============================================================================
+local function readBucks() return tonumber(CD.get("money")) or 0 end
+local function readGB() return tonumber(CD.get("gingerbread_2026")) or 0 end
+local function ownedCount(cat, kind)
+    local n = 0
+    for _, it in pairs((CD.get("inventory") or {})[cat] or {}) do
+        if it.kind == kind then n += 1 end
+    end
+    return n
+end
+local function findItem(cat, test)
+    for _, it in pairs((CD.get("inventory") or {})[cat] or {}) do
+        if test(it) then return it end
+    end
+end
+
+local function ensureSpawned()
+    local team = CD.get("team")
+    if CONFIG.babyFarm then
+        if team ~= "Babies" then
+            local ok = withTimeout(8, function()
+                return R.get("TeamAPI/ChooseTeam"):InvokeServer("Babies", { dont_respawn = (LP.Character ~= nil), source_for_logging = "intro_sequence" })
+            end)
+            if ok then log("baby", "joined Babies") end
+            task.wait(1.5)
+        end
+    elseif team == "Choosing" then
+        withTimeout(8, function() return R.get("TeamAPI/ChooseTeam"):InvokeServer("Parents", { dont_send_back_home = true, source_for_logging = "intro_sequence" }) end)
+    end
+    if not LP.Character then
+        withTimeout(8, function() return R.get("TeamAPI/Spawn"):InvokeServer() end)
+        task.wait(2.5)
+    end
+    pcall(function() asGame(UI.set_app_visibility, "MainMenuApp", false) end)
+    pcall(function() asGame(UI.set_app_visibility, "NewsApp", false) end)
+end
+
+local equipFailed = {}
+local lastPetCheck = 0
+local function petScore(p)
+    local props = type(p.properties) == "table" and p.properties or {}
+    local k = tostring(p.kind or "")
+    if k == "practice_dog" or k:find("_temp") or k:find("starter_egg") then return -1 end
+    return (tonumber(props.age) or 0) * 100000 + (tonumber(props.friendship_level) or 0) * 1000000 + (tonumber(props.xp) or 0)
+end
+
+local function ensurePets()
+    local wrappers = CD.get("pet_char_wrappers") or {}
+    local want = math.max(1, tonumber(CONFIG.maxPets) or 1)
+    if #wrappers >= want and os.clock() - lastPetCheck < 60 then return wrappers end
+    lastPetCheck = os.clock()
+    local inv = (CD.get("inventory") or {}).pets or {}
+    local cands = {}
+    for _, p in pairs(inv) do
+        local sc = petScore(p)
+        if sc >= 0 and (equipFailed[p.unique] or 0) < 3 then cands[#cands + 1] = { p = p, s = sc } end
+    end
+    table.sort(cands, function(a, b) return a.s > b.s end)
+    local equipped = {}
+    for _, w in pairs(wrappers) do if type(w) == "table" and w.pet_unique then equipped[w.pet_unique] = true end end
+    for i = 1, math.min(want, #cands) do
+        local p = cands[i].p
+        if not equipped[p.unique] then
+            local ok = withTimeout(8, function()
+                return R.get("ToolAPI/Equip"):InvokeServer(p.unique, { use_sound_delay = false, equip_as_last = (i > 1) })
+            end)
+            task.wait(1.2)
+            wrappers = CD.get("pet_char_wrappers") or {}
+            local found = false
+            for _, w in pairs(wrappers) do if type(w) == "table" and w.pet_unique == p.unique then found = true break end end
+            if found then
+                log("pet", "equipped %s", tostring(p.kind))
+                equipped[p.unique] = true
+            else
+                equipFailed[p.unique] = (equipFailed[p.unique] or 0) + 1
+                if i > 1 then break end   -- 1-pet account (no Pet Handler Pro)
+            end
+        end
+    end
+    return CD.get("pet_char_wrappers") or {}
+end
+
+local function getTargets()
+    ensureSpawned()
+    local list = {}
+    for idx, w in pairs(ensurePets()) do
+        if type(w) == "table" and w.pet_unique then
+            list[#list + 1] = {
+                w = w, who = "pet", slotId = "pet:" .. tostring(w.pet_unique),
+                tag = (#list == 0) and "pet" or ("pet" .. tostring(idx)),
+                key = { is_pet = true, pet_unique = w.pet_unique, player = LP, pet_id = w.pet_id },
+            }
+        end
+    end
+    if CONFIG.babyFarm then
+        local cw = CD.get("char_wrapper")
+        if type(cw) == "table" and cw.char then
+            list[#list + 1] = {
+                w = cw, who = "baby", slotId = "baby", tag = "baby",
+                key = { is_pet = false, player = LP },
+            }
+        end
+    end
+    return list
+end
+
+local function getRawAilment(t, kind)
+    local am = CD.get("ailments_manager")
+    if type(am) ~= "table" then return nil end
+    local map = (t.who == "pet") and (am.ailments and am.ailments[t.w.pet_unique]) or am.baby_ailments
+    if type(map) ~= "table" then return nil end
+    if type(map[kind]) == "table" and map[kind].kind == kind then return map[kind], kind end
+    for k, entry in pairs(map) do
+        if type(entry) == "table" and entry.kind == kind then return entry, k end
+    end
+end
+
+local function stillActive(key, kind)
+    local cur = AilClient.get_ailments_for_pet(key)
+    if type(cur) ~= "table" then return false, nil end
+    for _, a in pairs(cur) do if a.kind == kind then return true, a end end
+    return false, nil
+end
+
+local function livePetWrapper(petU)
+    for _, w in pairs(CD.get("pet_char_wrappers") or {}) do
+        if type(w) == "table" and w.pet_unique == petU then return w end
+    end
+end
+
+-- Preferred item check (free 3x bonus if already owned; buys cheap preferred only if CONFIG.buyPreferred)
+local function preferredItem(t, kind)
+    if t.who ~= "pet" then return nil end
+    local raw = getRawAilment(t, kind)
+    local wish = raw and raw.components and raw.components.preference
+    if not (wish and wish.item_kind and wish.item_category) then return nil end
+    local have = findItem(wish.item_category, function(e) return e.kind == wish.item_kind end)
+    if have then return have end
+    if CONFIG.buyPreferred then
+        local entry = InvDB[wish.item_category] and InvDB[wish.item_category][wish.item_kind]
+        if entry and entry.cost and entry.cost <= 100 and not entry.currency_id and readBucks() >= entry.cost + 300 then
+            withTimeout(8, function() return R.get("ShopAPI/BuyItem"):InvokeServer(wish.item_category, wish.item_kind, { buy_count = 1 }) end)
+            task.wait(0.6)
+            return findItem(wish.item_category, function(e) return e.kind == wish.item_kind end)
+        end
+    end
+end
+
+-- FREE / Ultra-Cheap Food & Sick Restock (0-Buck pizza, 0-Buck healing_apple, 1-Buck 8-use water)
+local RESTOCK = {
+    hungry  = { { "pizza", 0, 2 }, { "teachers_apple", 0, 2 }, { "apple", 1, 5 } },
+    thirsty = { { "water", 1, 3 }, { "chocolate_milk", 2, 3 } },
+    sick    = { { "healing_apple", 0, 2 } },
+}
+local foodInUse = {}
+
+local function findFood(kind)
+    local now = os.clock()
+    return findItem("food", function(it)
+        local e = InvDB.food and InvDB.food[it.kind]
+        return type(e) == "table" and e.ailment_to_boost == kind and (foodInUse[it.unique] or 0) < now
+    end)
+end
+
+local function ensureFood(kind)
+    local it = findFood(kind)
+    if it then return it end
+    for _, spec in ipairs(RESTOCK[kind] or {}) do
+        local id, cost, qty = spec[1], spec[2], spec[3]
+        if cost == 0 or ((CONFIG.autoBuyFood or CONFIG.spendBucks) and readBucks() >= 15) then
+            local ok, res = withTimeout(10, function() return R.get("ShopAPI/BuyItem"):InvokeServer("food", id, { buy_count = qty }) end)
+            log("shop", "buy %dx %s (cost %d) -> %s %s", qty, id, cost, tostring(ok), tostring(res))
+            if ok and res == "success" then
+                task.wait(0.5)
+                it = findFood(kind)
+                if it then return it end
+            end
+        end
+    end
+    return findFood(kind)
+end
+
+-- Direct PetActions.feed_pet (no FocusPetApp UI needed!) with FocusPetApp fallback
+local function feedPetDirect(w, itemObj)
+    foodInUse[itemObj.unique] = os.clock() + 15
+    local lw = livePetWrapper(w.pet_unique) or w
+    local pr = lw and lw.char and lw.char:FindFirstChild("HumanoidRootPart")
+    local ok = false
+    if pr then
+        ok = withTimeout(10, function()
+            return Fsys("PetActions").feed_pet(lw, {
+                item = itemObj,
+                spawn_cframe = pr.CFrame * CFrame.new(0, 1, -2) * CFrame.fromAxisAngle(Vector3.new(1, 0, 0), math.pi / 2),
+            })
+        end)
+    end
+    if not ok then
+        local fp = UI and UI.apps and UI.apps.FocusPetApp
+        if fp and type(fp.feed_pet) == "function" then
+            ok = withTimeout(10, function() return fp:feed_pet(itemObj) end)
+        end
+    end
+    foodInUse[itemObj.unique] = nil
+    return ok
+end
+
+local function babyEat(kind)
+    local it = ensureFood(kind)
+    if not it then return false, "no food for " .. kind end
+    foodInUse[it.unique] = os.clock() + 10
+    local ok, err = withTimeout(15, function()
+        pcall(function() R.get("ToolAPI/Equip"):InvokeServer(it.unique, {}) end)
+        task.wait(0.3)
+        R.get("ToolAPI/ServerUseTool"):InvokeServer(it.unique, "START")
+        task.wait(0.7)
+        R.get("ToolAPI/ServerUseTool"):InvokeServer(it.unique, "END")
+    end)
+    foodInUse[it.unique] = nil
+    return ok, err
+end
+
+-- ============================================================================
+--  AILMENT HANDLERS  (ALL 20/20 AILMENTS + 6s rate>0 FAST-FAIL)
+-- ============================================================================
+local LOCATION     = { salon = "Salon", school = "School", pizza_party = "PizzaShop", cat_cafe = "CatCafe" }
+local FURNITURE    = { sleepy = true, dirty = true, toilet = true, hungry = true, thirsty = true }
+local ITEM_NEED    = { hungry = true, thirsty = true }
+local REMOTE_NEEDS = { mystery = true, pet_me = true, sleepy = true, dirty = true, toilet = true, hungry = true, thirsty = true, bored = true, sick = true, at_work = true }
+local PRIORITY     = {
+    party_zone = 1, at_work = 1, mystery = 1, sick = 1, sleepy = 1, dirty = 1, toilet = 1, hungry = 1, thirsty = 1, pet_me = 1,
+    salon = 2, school = 2, pizza_party = 2, cat_cafe = 2, play = 2, walk = 2, ride = 2,
+    bored = 3, beach_party = 3, camping = 3, ice_skating = 3,
+}
+local MYSTERY_PICK = {
+    hungry = 1, thirsty = 1, dirty = 1, sleepy = 1, toilet = 1, sick = 1,
+    pet_me = 2, walk = 2, ride = 2, salon = 3, school = 3, pizza_party = 3, cat_cafe = 3, play = 3,
+    bored = 4, camping = 4, beach_party = 4,
+}
+
+local function activateHouseFurn(kind, w, who)
+    if houseFurnCachedAt == 0 then scanHouseFurnCache() end
+    local list = houseFurnCache[kind]
+    if not list or #list == 0 then return false, "no cached furniture for " .. kind end
+    local entry
+    for _, cand in ipairs(list) do
+        if ((who == "baby") and cand.babyValid or cand.petValid) and not furnInUse[cand.unique] then
+            entry = cand; break
+        end
+    end
+    if not entry then return false, "furniture busy for " .. kind end
+    local lw = (who == "pet") and (livePetWrapper(w.pet_unique) or w) or w
+    local targetChar = (who == "baby") and LP.Character or (lw and lw.char)
+    if not targetChar or not targetChar.Parent then return false, "no live character" end
+    local cf = entry.cframe
+    if typeof(cf) ~= "CFrame" then
+        local okP, piv = pcall(function() return targetChar:GetPivot() end)
+        if not okP or typeof(piv) ~= "CFrame" then return false, "no pivot" end
+        cf = piv
+    end
+
+    furnInUse[entry.unique] = true
+    local petU = (who == "pet") and lw.pet_unique or nil
+    local co = spawnManaged(function()
+        asGame(function()
+            if petU then pcall(function() R.get("PetAPI/ExitFurnitureUseStates"):InvokeServer(petU) end) end
+            R.get("HousingAPI/ActivateFurniture"):InvokeServer(LP, entry.unique, entry.useBlock, { cframe = cf }, targetChar)
+        end)
+        furnInUse[entry.unique] = nil
+    end)
+    return true, nil, co, entry.unique
+end
+
+local function petMeHandler(w, key)
+    local lw = livePetWrapper(w.pet_unique) or w
+    -- Fast 2-burst remote path (1s when focused)
+    for _ = 1, 2 do
+        local pChar = lw and lw.char
+        asGame(function()
+            if pChar then R.get("AdoptAPI/FocusPet"):FireServer(pChar) end
+            task.wait(0.3)
+            R.get("PetAPI/PetPetted"):FireServer(w.pet_unique, LP)
+            R.get("AilmentsAPI/ProgressPetMeAilment"):FireServer(w.pet_unique)
+            task.wait(0.35)
+            if pChar then R.get("AdoptAPI/UnfocusPet"):FireServer(pChar) end
+        end)
+        task.wait(0.8)
+        if not stillActive(key, "pet_me") then return true end
+    end
+    -- Clean gesture fallback from adoptme_farm.luau (resets is_petting/is_reacting!)
+    Opt.pauseVoidCam(true)
+    local ok = false
+    pcall(function()
+        asGame(function()
+            for _, app in ipairs({ "MainMenuApp", "SettingsApp", "TradeApp", "NewsApp" }) do
+                pcall(UI.set_app_visibility, app, false)
+            end
+            local focus = UI.apps.FocusPetApp
+            local h = focus.petting_handler
+            if not h.pet_entity then
+                focus:capture_focus(lw)
+                local t0 = os.clock()
+                repeat task.wait(0.1) until h.pet_entity or os.clock() - t0 > 5
+            end
+            if h.pet_entity then
+                local tick = 0
+                h.is_petting, h.is_reacting = false, false
+                h.get_position = function()
+                    tick += 1
+                    local cam = workspace.CurrentCamera
+                    local c = cam and (cam.ViewportSize * 0.5) or Vector2.new(400, 300)
+                    return c + Vector2.new(math.sin(tick / 4) * 40, math.cos(tick / 4) * 40)
+                end
+                h.is_holding_pet_button = true
+                local gCo = spawnManaged(function() asGame(function() h:start_petting("pet_me", true) end) end)
+                local t1 = os.clock()
+                while alive() and stillActive(key, "pet_me") and os.clock() - t1 < 10 do task.wait(0.25) end
+                cancelManaged(gCo)
+                h.is_holding_pet_button = false
+                h.get_position = nil
+                pcall(function() focus:release_focus() end)
+                pcall(UI.set_app_visibility, "FocusPetApp", false)
+            end
+        end)
+        ok = not stillActive(key, "pet_me")
+    end)
+    Opt.pauseVoidCam(false)
+    return ok, ok and nil or "pet_me gesture did not complete"
+end
+
+local function fastDirtyPet(w, key)
+    local lw = livePetWrapper(w.pet_unique) or w
+    asGame(function()
+        if lw and lw.char then R.get("AdoptAPI/FocusPet"):FireServer(lw.char) end
+        task.wait(0.3)
+        R.get("AilmentsAPI/ProgressDirtyAilment"):FireServer(w.pet_unique)
+        task.wait(0.4)
+        if lw and lw.char then R.get("AdoptAPI/UnfocusPet"):FireServer(lw.char) end
+    end)
+    task.wait(1.0)
+    return not stillActive(key, "dirty")
+end
+
+local cooldown = {}
+local activeTargets = {}
+local busy, busySince, curWorld = false, 0, nil
+local function updateStatus()
+    local parts = {}
+    if busy and curWorld then parts[#parts + 1] = curWorld end
+    for _, info in pairs(activeTargets) do if info and info.label then parts[#parts + 1] = info.label end end
+    M.status = #parts > 0 and table.concat(parts, " + ") or "idle (void low-RAM)"
+end
+local function setBusy(state, label)
+    busy = state
+    busySince = state and os.clock() or 0
+    curWorld = state and label or nil
+    updateStatus()
+end
+
+local function runNeed(t, pick, isRemote)
+    local kind, w, key = pick.kind, t.w, t.key
+    local cdKey = t.slotId .. ":" .. kind
+    local limit, fastFailFurn = 70, false
+    local okH, err, childCo, usedFurnU = true, nil, nil, nil
+
+    if LOCATION[kind] then
+        if CONFIG.voidIdle then parkOnPlatform("__PotsVoidPlat", VOID_POS) end
+        okH = setServerLoc(LOCATION[kind], nil, nil)
+        if not okH then okH = goTo(LOCATION[kind]) end
+        if not okH then err = "setLocation " .. LOCATION[kind] .. " failed" end
+
+    elseif kind == "party_zone" then
+        limit = 30
+        local okAA, pz = asGame(function() return require(RS.new.modules.AdminAbuse).get_value("party_zone") end)
+        if not (okAA and type(pz) == "table" and type(pz.position) == "table") then
+            okH, err = false, "party_zone inactive"
+        else
+            local dest = tostring(pz.destination_id or "MainMap")
+            setServerLoc(dest, nil, dest == "MainMap" and "Winter26" or nil)
+            local foCf = CFrame.identity
+            pcall(function()
+                local is = workspace:FindFirstChild("InteriorsStreamed")
+                local full = dest == "MainMap" and "MainMap!Winter26" or dest
+                local mod = (is and is:FindFirstChild(full)) or (workspace:FindFirstChild("Interiors") and workspace.Interiors:FindFirstChild(full))
+                local fo = mod and mod:FindFirstChild("FurnitureOrigin", true)
+                if fo and fo:IsA("BasePart") then foCf = fo.CFrame end
+            end)
+            local bp = (foCf * CFrame.new(pz.position[1], pz.position[2], pz.position[3])).Position
+            local sky = Vector3.new(bp.X, bp.Y + 100, bp.Z)
+            okH = parkOnPlatform("__PotsPartyPlat", sky)
+            if okH then
+                childCo = spawnManaged(function()
+                    local t1 = os.clock()
+                    while alive() and os.clock() - t1 < 30 and stillActive(key, kind) do
+                        local r = hrp()
+                        if r and not r.Anchored and (Vector2.new(r.Position.X, r.Position.Z) - Vector2.new(sky.X, sky.Z)).Magnitude > 10 then
+                            parkOnPlatform("__PotsPartyPlat", sky)
+                        end
+                        task.wait(1.5)
+                    end
+                end)
+            end
+        end
+
+    elseif kind == "at_work" then
+        limit = 8
+        okH = asGame(function() R.get("RoleplayAPI/AbandonRoleplayRole"):FireServer() end)
+
+    elseif kind == "mystery" then
+        limit = 8
+        okH, err = asGame(function()
+            local raw = getRawAilment(t, "mystery")
+            if not (raw and raw.components and raw.components.mystery) then error("no mystery data") end
+            local slots = MysteryH.get_action(raw):_get_ailment_slots(key)
+            local bi, bk
+            for i, k in pairs(slots) do
+                if MYSTERY_PICK[k] and (not bk or MYSTERY_PICK[k] < MYSTERY_PICK[bk]) then bi, bk = i, k end
+            end
+            if not bi then error("no doable mystery slot") end
+            R.get("AilmentsAPI/ChooseMysteryAilment"):FireServer(w.pet_unique, raw.components.mystery.ailment_key, bi, bk)
+            log("need", "mystery -> %s", tostring(bk))
+        end)
+
+    elseif kind == "sick" then
+        limit = 15
+        local it = ensureFood("sick")
+        if it then
+            okH, err = (t.who == "baby") and babyEat("sick") or feedPetDirect(w, it)
+        else
+            okH, err = false, "no healing_apple"
+        end
+
+    elseif FURNITURE[kind] then
+        limit = 35
+        if ITEM_NEED[kind] and t.who == "baby" then
+            for _ = 1, 10 do
+                okH, err = babyEat(kind)
+                if not okH or not stillActive(key, kind) then break end
+                task.wait(0.35)
+            end
+        else
+            -- Check free 3x preferred food item for pets first!
+            local pref = ITEM_NEED[kind] and preferredItem(t, kind) or nil
+            if pref and feedPetDirect(w, pref) then
+                limit = 15
+            else
+                fastFailFurn = true
+                okH, err, childCo, usedFurnU = activateHouseFurn(kind, w, t.who)
+                if not okH and kind == "dirty" and t.who == "pet" then
+                    fastFailFurn, limit = false, 12
+                    okH, err = fastDirtyPet(w, key)
+                end
+            end
+        end
+
+    elseif kind == "pet_me" then
+        limit = 15
+        okH, err = petMeHandler(w, key)
+
+    elseif kind == "play" then
+        limit = 55
+        local toy = preferredItem(t, "play") or findItem("toys", function(it)
+            local k = tostring(it.kind)
+            return not k:find("wrapped_gift") and not k:find("lightning_dimension")
+                and (k:find("bone") or k:find("ball") or k:find("disc") or k:find("squeak") or k:find("chew"))
+        end) or findItem("toys", function(it)
+            local k = tostring(it.kind)
+            return not k:find("wrapped_gift") and not k:find("lightning_dimension")
+        end)
+        if not toy then
+            okH, err = false, "no toy"
+        else
+            parkOnPlatform("__PotsVoidPlat", VOID_POS)
+            Opt.setFps(CONFIG.activeFps)
+            childCo = spawnManaged(function()
+                local okE, cType = asGame(function() return Fsys("AdoptMeEnums/PetEntities/PetObjectCreatorType").DroppableToy end)
+                for _ = 1, 7 do
+                    if not (alive() and stillActive(key, kind)) then break end
+                    local r = hrp()
+                    if okE and cType and r then
+                        asGame(function()
+                            R.get("PetObjectAPI/CreatePetObject"):InvokeServer(cType, {
+                                unique_id = toy.unique,
+                                reaction_name = "ThrowToyReaction",
+                                pet_unique = w.pet_unique,
+                                spawn_cframe = r.CFrame * CFrame.new(0, 0, -6),
+                            })
+                        end)
+                    end
+                    task.wait(5.5)
+                end
+                pcall(function() asGame(function() R.get("ToolAPI/UnequipAll"):FireServer() end) end)
+                Opt.restoreFps()
+            end)
+        end
+
+    elseif kind == "walk" then
+        limit = 55
+        okH = parkOnPlatform("__PotsVoidPlat", VOID_POS)
+        if okH then
+            Opt.setFps(CONFIG.activeFps)
+            childCo = spawnManaged(function()
+                local t1, step = os.clock(), 0
+                while alive() and os.clock() - t1 < 55 and stillActive(key, kind) do
+                    local c = LP.Character
+                    local h = c and c:FindFirstChildOfClass("Humanoid")
+                    step += 1
+                    if h then h:MoveTo(VOID_POS + Vector3.new(step % 2 == 0 and 24 or -24, 4, 0)) end
+                    task.wait(2.2)
+                end
+                Opt.restoreFps()
+            end)
+        end
+
+    elseif kind == "ride" then
+        limit = 55
+        local stroller = preferredItem(t, "ride")
+            or findItem("strollers", function(it) return it.kind == "stroller-default" end)
+            or findItem("strollers", function() return true end)
+        if not stroller then
+            okH, err = false, "no stroller"
+        else
+            parkOnPlatform("__PotsVoidPlat", VOID_POS)
+            local lw = livePetWrapper(w.pet_unique) or w
+            withTimeout(8, function() return R.get("ToolAPI/Equip"):InvokeServer(stroller.unique, { chars_to_sit = { lw } }) end)
+            task.wait(0.8)
+            pcall(function()
+                asGame(function()
+                    local act = UI.apps.ToolApp.active_tools and UI.apps.ToolApp.active_tools[stroller.unique]
+                    local mh = act and act.tool and act.tool:FindFirstChild("ModelHandle")
+                    local seats = mh and mh:FindFirstChild("TouchToSits")
+                    local seat = seats and seats:GetChildren()[1]
+                    if seat and lw and lw.char then R.get("AdoptAPI/UseStroller"):InvokeServer(LP, lw.char, seat) end
+                end)
+            end)
+            Opt.setFps(CONFIG.activeFps)
+            childCo = spawnManaged(function()
+                local t1, step = os.clock(), 0
+                while alive() and os.clock() - t1 < 55 and stillActive(key, kind) do
+                    local c = LP.Character
+                    local h = c and c:FindFirstChildOfClass("Humanoid")
+                    step += 1
+                    if h then h:MoveTo(VOID_POS + Vector3.new(step % 2 == 0 and 26 or -26, 4, 0)) end
+                    task.wait(2.2)
+                end
+                Opt.restoreFps()
+                pcall(function() asGame(function() R.get("ToolAPI/Unequip"):InvokeServer(stroller.unique, {}) end) end)
+                pcall(function() asGame(function() R.get("AdoptAPI/UnequipStroller"):FireServer() end) end)
+            end)
+        end
+
+    elseif kind == "ice_skating" then
+        limit = 70
+        setServerLoc("MainMap", nil, "Winter26")
+        local skates = findItem("transport", function(it) return it.kind == "ice_skates" end)
+        if skates then
+            asGame(ToolMgr.equip, skates, { equip_as_last = true })
+        else
+            -- Fallback from adoptme_farm.luau: stand on IceSkatingPart even without ice_skates!
+            local r = hrp()
+            if r then
+                r.CFrame = CFrame.new(RINK_POS + Vector3.new(0, 6, 0))
+                pcall(function() LP:RequestStreamAroundAsync(RINK_POS, 8) end)
+                task.wait(1.5)
+                local ice
+                for _, part in ipairs(CollSvc:GetTagged("IceSkatingPart")) do
+                    if part:IsA("BasePart") then ice = part; break end
+                end
+                if ice then r.CFrame = CFrame.new(ice.Position + Vector3.new(0, ice.Size.Y / 2 + 3, 0)) end
+            end
+        end
+
+    elseif kind == "bored" and houseFurnCache.bored and #houseFurnCache.bored > 0 then
+        limit, fastFailFurn = 30, true
+        okH, err, childCo, usedFurnU = activateHouseFurn("bored", w, t.who)
+
+    elseif kind == "camping" or kind == "beach_party" or kind == "bored" then
+        limit = 70
+        setServerLoc("MainMap", nil, "Winter26")
+        local sm = workspace:FindFirstChild("StaticMap")
+        local basePos, yOff, platName
+        if kind == "camping" then
+            local p = sm and sm:FindFirstChild("Campsite") and sm.Campsite:FindFirstChild("CampsiteOrigin")
+            basePos, yOff, platName = (p and p.Position) or CAMP_STATIC, 100, "__PotsCampPlat"
+        elseif kind == "beach_party" then
+            local p = sm and sm:FindFirstChild("Beach") and sm.Beach:FindFirstChild("BeachPartyAilmentTarget")
+            basePos, yOff, platName = (p and p.Position) or BEACH_STATIC, 120, "__PotsBeachPlat"
+        else
+            local p = sm and sm:FindFirstChild("Park") and sm.Park:FindFirstChild("AilmentTarget")
+            basePos, yOff, platName = (p and p.Position) or PARK_STATIC, 40, "__PotsVoidPlat"
+        end
+        local sky = basePos + Vector3.new(0, yOff, 0)
+        okH = parkOnPlatform(platName, sky)
+        if okH then
+            childCo = spawnManaged(function()
+                local t1 = os.clock()
+                while alive() and os.clock() - t1 < 70 and stillActive(key, kind) do
+                    local r = hrp()
+                    if r and not r.Anchored and (r.Position - sky).Magnitude > 18 then parkOnPlatform(platName, sky) end
+                    task.wait(3)
+                end
+            end)
+        end
+    end
+
+    if not okH then
+        cancelManaged(childCo)
+        if usedFurnU then furnInUse[usedFurnU] = nil end
+        if err and tostring(err):find("furniture busy", 1, true) then
+            cooldown[cdKey] = os.clock() + 3
+            return
+        end
+        cooldown[cdKey] = os.clock() + 120
+        M.failed += 1
+        log("need", "%s %s skipped 2m: %s", t.tag, kind, tostring(err))
+        return
+    end
+
+    -- Wait for completion (with adoptme_farm.luau's 7s rate>0 fast-fail for furniture!)
+    local t0, lastGain, lastP = os.clock(), os.clock(), 0
+    while alive() and os.clock() - t0 < 180 and (os.clock() - t0 < limit or os.clock() - lastGain < 12) do
+        task.wait(0.8)
+        local active, a = stillActive(key, kind)
+        if not active then
+            cancelManaged(childCo)
+            if usedFurnU then
+                furnInUse[usedFurnU] = nil
+                pcall(function() asGame(function()
+                    if t.who == "pet" then R.get("PetAPI/ExitFurnitureUseStates"):InvokeServer(w.pet_unique)
+                    else R.get("AdoptAPI/ExitSeatStates"):FireServer() end
+                end) end)
+            end
+            if not isRemote then Opt.restoreFps() end
+            M.progressAt = os.clock()
+            if kind ~= "mystery" then
+                M.done += 1
+                if t.who == "pet" then M.petDone += 1 else M.babyDone += 1 end
+                M.byKind[kind] = (M.byKind[kind] or 0) + 1
+            end
+            log("need", "%s done %s (%ds)", t.tag, kind, math.floor(os.clock() - t0))
+            return
+        end
+        local okP, prog = pcall(a.get_progress, a)
+        if okP and prog and prog > lastP + 0.001 then lastP, lastGain = prog, os.clock() end
+        -- Fast-fail furniture that never started ticking after 7s (saves 30s+ per retry!)
+        if fastFailFurn and os.clock() - t0 >= 7 and lastP <= 0.001 then
+            local raw = getRawAilment(t, kind)
+            if not raw or (raw.rate or 0) <= 0 then
+                break
+            end
+        end
+    end
+
+    cancelManaged(childCo)
+    if usedFurnU then
+        furnInUse[usedFurnU] = nil
+        pcall(function() asGame(function()
+            if t.who == "pet" then R.get("PetAPI/ExitFurnitureUseStates"):InvokeServer(w.pet_unique)
+            else R.get("AdoptAPI/ExitSeatStates"):FireServer() end
+        end) end)
+    end
+    if not isRemote then Opt.restoreFps() end
+    if not alive() then return end
+    M.failed += 1
+    local cdSec = (fastFailFurn or kind == "sick") and 20 or 120
+    cooldown[cdKey] = os.clock() + cdSec
+    log("need", "%s %s timed out (%d%%), retry in %ds", t.tag, kind, math.floor(lastP * 100), cdSec)
+end
+
+-- ============================================================================
+--  AUTO-LURES + ZERO-DOWNLOAD LIGHTNING DIMENSION 2026 BAIT FACTORY
+-- ============================================================================
+local LureMod = (function()
+    local LM = { lastTry = -1e9 }
+    local okLN, LuresNet = pcall(require, RS.new.modules.Lures.LuresNet)
+    local okLDN, LDNet   = pcall(require, RS.SharedModules.ContentPacks.LightningDimension2026.Game.LightningDimensionNet)
+    LM.okLD = okLDN
+    local PILE_POS = Vector3.new(-2892.203, 7006.481, -5825.691)
+    local BORE_U   = "f-2"
+
+    function LM.stock()
+        return ownedCount("food", "lightning_dimension_2026_cookie_bait") + ownedCount("food", "lightning_dimension_2026_cake_bait")
+    end
+
+    local function toyUniques(kind)
+        local out = {}
+        for u, it in pairs((CD.get("inventory") or {}).toys or {}) do
+            if it.kind == kind then out[#out + 1] = u end
+        end
+        return out
+    end
+
+    local function equipForked()
+        local it = findItem("toys", function(e) return e.kind == "lightning_dimension_2026_forked_bottle" end)
+        if it then asGame(ToolMgr.equip, it); return true end
+        return false
+    end
+
+    local function craftAtBore(baitKey)
+        local cap = toyUniques("lightning_dimension_2026_captured_lightning")
+        if #cap < 3 then return false end
+        setServerLoc("LightningDimension", nil, nil)
+        task.wait(0.25)
+        local n = 0
+        while #cap >= 3 and alive() do
+            local ok = asGame(function()
+                return R.get("HousingAPI/ActivateInteriorFurniture"):InvokeServer(
+                    BORE_U, "UseBlock", { key = baitKey, item_list = { r_1 = cap[1], r_2 = cap[2], r_3 = cap[3] } }, LP.Character
+                )
+            end)
+            if not ok then break end
+            n += 1
+            task.wait(0.8)
+            cap = toyUniques("lightning_dimension_2026_captured_lightning")
+        end
+        if n > 0 then log("lure", "crafted %dx lightning %s bait at Bore (stock=%d)", n, baitKey, LM.stock()) end
+        return n > 0
+    end
+
+    function LM.farmBait()
+        local cfg = CONFIG.lightningDimension
+        if not (cfg and cfg.enabled and okLDN) then return false end
+        local baitKey = (cfg.baitKey == "cake") and "cake" or "cookie"
+        local maxB = tonumber(cfg.maxBaits) or 3
+        if maxB > 0 and LM.stock() >= maxB then return false end
+        if #toyUniques("lightning_dimension_2026_captured_lightning") >= 3 then return craftAtBore(baitKey) end
+
+        setServerLoc("LightningDimension", nil, nil)
+        Opt.setFps(CONFIG.activeFps)
+        if #toyUniques("lightning_dimension_2026_forked_bottle") < 3 then
+            parkOnPlatform("__PotsVoidPlat", PILE_POS - Vector3.new(0, 2, 0))
+            task.wait(0.5)
+            local okT, resT = withTimeout(10, LDNet.TakeBottle.invoke_server_async, LDNet.TakeBottle)
+            if okT and type(resT) == "table" and resT.ok then
+                log("lure", "lightning: grabbed %d forked bottles", tonumber(resT.count) or 0)
+            end
+            task.wait(0.35)
+        end
+
+        local queue = {}
+        local wConn = LDNet.StrikeWarning:on_client_event(function(d)
+            if alive() and type(d) == "table" and typeof(d.position) == "Vector3" then
+                queue[#queue + 1] = { pos = d.position, at = os.clock() + 7.0 }
+                while #queue > 8 do table.remove(queue, 1) end
+            end
+        end)
+        pcall(function()
+            equipForked()
+            local t0 = os.clock()
+            while alive() and os.clock() - t0 < 50 do
+                if #toyUniques("lightning_dimension_2026_captured_lightning") >= 3 then break end
+                while #queue > 0 and os.clock() > queue[1].at + 0.55 do table.remove(queue, 1) end
+                if queue[1] then
+                    local p = queue[1].pos
+                    parkOnPlatform("__PotsVoidPlat", Vector3.new(p.X, p.Y - 2, p.Z))
+                    equipForked()
+                end
+                task.wait(0.35)
+            end
+            craftAtBore(baitKey)
+        end)
+        disconnectConn(wConn)
+        Opt.restoreFps()
+        if CONFIG.voidIdle then parkOnPlatform("__PotsVoidPlat", VOID_POS) end
+        return true
+    end
+
+    if okLN then
+        spawnManaged(function()
+            while alive() do
+                pcall(function()
+                    local mgr = CD.get("lures_2023_lure_manager")
+                    local lmap = type(mgr) == "table" and mgr.lures_map or {}
+                    local slots = { "BasicLure" }
+                    if type(mgr) == "table" and mgr.owns_premium_lure then slots[2] = "PremiumLure" end
+                    local st = {}
+                    for _, slot in ipairs(slots) do
+                        local entry = lmap[slot]
+                        if entry and entry.finished then
+                            local okC = withTimeout(30, LuresNet.ClaimLure.invoke_server_async, LuresNet.ClaimLure, slot)
+                            log("lure", "claimed %s -> %s", slot, tostring(okC))
+                            task.wait(1.2)
+                            mgr = CD.get("lures_2023_lure_manager")
+                            lmap = type(mgr) == "table" and mgr.lures_map or {}
+                            entry = lmap[slot]
+                        end
+                        if not entry then
+                            local chosen = findItem("food", function(it) return it.kind == CONFIG.lureBaitId end)
+                                or findItem("food", function(it) return it.kind == "lightning_dimension_2026_cookie_bait" or it.kind == "lightning_dimension_2026_cake_bait" end)
+                                or findItem("food", function(it) local e = InvDB.food[it.kind]; return type(e) == "table" and e.is_lure_bait end)
+                            if chosen then
+                                asGame(LuresNet.BaitLure.fire_server, LuresNet.BaitLure, { lure_type = slot, bait_unique = chosen.unique })
+                                log("lure", "baited %s with %s", slot, tostring(chosen.kind))
+                                st[#st + 1] = "baited"
+                            else
+                                st[#st + 1] = "empty"
+                            end
+                        else
+                            local bk = tostring(entry.bait_kind or "bait"):gsub("lightning_dimension_2026_", "")
+                            local s0, lt = tonumber(entry.lure_start_timestamp), InvDB.food[entry.bait_kind] and tonumber(InvDB.food[entry.bait_kind].lure_time)
+                            local rem = (s0 and lt) and string.format(" %dm", math.max(0, math.floor((s0 + lt - os.time()) / 60))) or ""
+                            st[#st + 1] = bk .. rem
+                        end
+                    end
+                    M.lureState = table.concat(st, " | ") .. string.format(" [stock:%d]", LM.stock())
+                end)
+                task.wait(15)
+            end
+        end)
+    end
+    return LM
+end)()
+
+-- ============================================================================
+--  WINTER 2026 GINGERBREAD  (Zero-enter_smooth Rink + Zero-Scene MicroMoments + Gifts)
+-- ============================================================================
+local XmasMod = (function()
+    local X = { lastSweepAt = -1e9, lastCycle = nil, lastGift = -1e9 }
+    local okIN, IceNet   = pcall(require, RS.SharedModules.ContentPacks.Winter2026.Game.IceSkating.IceSkatingNet)
+    local okPN, PilesNet = pcall(require, RS.new.modules.CurrencyPiles.CurrencyPilesNet)
+    local okGN, GiftNet  = pcall(require, RS.new.modules.ChristmasGifting.ChristmasGiftingNet)
+    local okGC, GiftC    = pcall(require, RS.new.modules.ChristmasGifting.ChristmasGiftingConstants)
+    local okGR, GiftRules= pcall(require, RS.new.modules.ChristmasGifting.ChristmasGiftingRules)
+    local okMN, MMNet    = pcall(require, RS.SharedModules.ContentPacks.Winter2026.Game.MicroMoments.MicroMomentNet)
+    local okMMA, MMAreas = pcall(require, RS.SharedModules.ContentPacks.Winter2026.Game.MicroMoments.MicroMomentAreas)
+    local RINK_PILE = "winter_2026_ice_skating_pile"
+
+    local MM_WIN = {
+        arctic_lemming = function(send) send("bowled", { pins = 10 }) end,
+        flying_squirrel = function(send) send("throw", { power = 1 }) end,
+        snowshoe_hare = function(send, r) send("caught", { position = r.Position }) end,
+        clockwork_mouse = function(send) for _ = 1, 12 do send("wind_up", {}); task.wait(0.15) end end,
+        teddy_bear_friend = function(send, r)
+            local p = r.Position
+            send("place", { positions = { p, p, p, p } }); task.wait(0.4)
+            for i = 1, 4 do send("pick_up", { index = i }); task.wait(0.25); send("deliver", { index = i }); task.wait(0.25) end
+        end,
+        baby_strawberry_shortcake_bat_dragon = function(send) for _ = 1, 10 do send("rock", {}); task.wait(0.85) end end,
+    }
+
+    local mmQueue = {}
+    if okMN and CONFIG.winter2026.microMoments then
+        trackConn(MMNet.Started:on_client_event(function(d)
+            if alive() and type(d) == "table" and d.session_id then
+                d._at = os.clock()
+                mmQueue[#mmQueue + 1] = d
+                while #mmQueue > 4 do table.remove(mmQueue, 1) end
+            end
+        end))
+    end
+
+    local function playMoment(d)
+        local win = MM_WIN[d.kind]
+        if not win then asGame(MMNet.Abort.fire_server, MMNet.Abort, { session_id = d.session_id }); return end
+        local r = hrp()
+        if not r then return end
+        asGame(MMNet.Ack.fire_server, MMNet.Ack, { session_id = d.session_id, status = "ready", cframe = r.CFrame })
+        task.wait(0.35)
+        asGame(MMNet.Begin.fire_server, MMNet.Begin, { session_id = d.session_id })
+        task.wait(0.55)
+        win(function(t, pl) asGame(MMNet.Message.fire_server, MMNet.Message, { session_id = d.session_id, type = t, payload = pl }) end, r)
+        task.wait(0.9)
+        local before = readGB()
+        local ok, res = withTimeout(15, MMNet.Submit.invoke_server_async, MMNet.Submit, { session_id = d.session_id, result = {} })
+        task.wait(1.0)
+        log("xmas", "micro moment %s -> %s (+%d GB%s)", tostring(d.kind), ok and "ok" or tostring(res),
+            readGB() - before, (type(res) == "table" and res.capped) and " CAPPED" or "")
+    end
+
+    local function rinkRoot()
+        local s = workspace:FindFirstChild("InteriorsStreamed")
+        return s and s:FindFirstChild("Winter2026IceSkating", true)
+    end
+
+    local function rinkSweep()
+        setServerLoc("MainMap", nil, "Winter26")
+        Opt.setFps(CONFIG.activeFps)
+        Opt.setStream(300)
+        local okR, done, why = pcall(function()
+            local r = hrp()
+            if r then
+                r.Anchored = false
+                r.CFrame = CFrame.new(RINK_POS + Vector3.new(0, 6, 0))
+                pcall(function() LP:RequestStreamAroundAsync(RINK_POS, 10) end)
+            end
+            local root, t0 = rinkRoot(), os.clock()
+            while not root and alive() and os.clock() - t0 < 12 do task.wait(0.5); root = rinkRoot() end
+            if not root then return false, "no ice rink streamed" end
+            local nav = root:FindFirstChild("GingerbreadCollectionNavPart", true)
+            if nav and r then
+                r.CFrame = CFrame.new(nav.Position + Vector3.new(0, 4, 0))
+                pcall(function() LP:RequestStreamAroundAsync(nav.Position, 10) end)
+            end
+            local markers = root:WaitForChild("GingerbreadMarkers", 10)
+            t0 = os.clock()
+            while markers and #markers:GetChildren() < 35 and os.clock() - t0 < 8 do task.wait(0.5) end
+            local interior = root.Parent.Name
+            local mgr = CD.get("winter_2026_ice_skating_manager") or {}
+            if CONFIG.winter2026.autoIceRace then
+                local st = (mgr.race_quest_stages_by_interior or {})[interior]
+                if not st or st == "first_time" then
+                    asGame(IceNet.SubmitIceSkatingTime.fire_server, IceNet.SubmitIceSkatingTime, { interior_name = interior, submitted_time = 75 })
+                    task.wait(1)
+                    asGame(IceNet.RedeemRacingReward.fire_server, IceNet.RedeemRacingReward, interior)
+                    log("xmas", "claimed one-time ice skating race bonus")
+                end
+            end
+            local cap, sent = (mgr.gingerbread_captured_set_by_interior or {})[interior] or {}, 0
+            for _ = 1, 2 do
+                local ps = 0
+                for _, m in ipairs(markers and markers:GetChildren() or {}) do
+                    if not alive() then break end
+                    r = hrp()
+                    if not cap[m.Name] and r and m:IsA("BasePart") then
+                        r.CFrame = CFrame.new(m.Position + Vector3.new(0, 2, 0))
+                        task.wait(0.15)
+                        asGame(IceNet.PickUpGingerbread.fire_server, IceNet.PickUpGingerbread, { interior_name = interior, gingerbread_id = m.Name })
+                        cap[m.Name] = true; sent += 1; ps += 1
+                        task.wait(0.08)
+                    end
+                end
+                if ps == 0 or not alive() then break end
+                task.wait(0.7)
+            end
+            task.wait(1.2)
+            local pile = root:FindFirstChild("GingerbreadPile", true)
+            r = hrp()
+            if pile and r then r.CFrame = CFrame.new(pile.Position + Vector3.new(0, 4, 0)) end
+            task.wait(1.0)
+            local before = readGB()
+            local pm = CD.get("currency_piles_manager")
+            local pend = pm and pm[RINK_PILE] and pm[RINK_PILE].pending or 0
+            if pend > 0 then withTimeout(15, PilesNet.Claim.invoke_server_async, PilesNet.Claim, RINK_PILE) end
+            task.wait(1.0)
+            if sent == 0 and pend == 0 then return false, "no spots loaded" end
+            log("xmas", "rink: picked %d spots, pile %d -> GB %d (+%d)", sent, pend, readGB(), readGB() - before)
+            return true
+        end)
+        Opt.restoreStream()
+        Opt.restoreFps()
+        return okR and done, okR and why or tostring(done)
+    end
+
+    local function giftTick()
+        local gCfg = CONFIG.winter2026.gifting
+        local store = CD.get(GiftC.STORE_KEY) or {}
+        if CONFIG.spendBucks and gCfg.buyKioskGifts and GiftRules.is_kiosk_open(os.time()) then
+            local n = math.min(GiftRules.get_kiosk_purchases_left(store.kiosk_bought_today, os.time()),
+                math.floor((readBucks() - gCfg.keepBucks) / GiftC.KIOSK_BIG_GIFT_PRICE))
+            if n > 0 then
+                withTimeout(15, GiftNet.BuyKioskGift.invoke_server_async, GiftNet.BuyKioskGift, n)
+                task.wait(1)
+                store = CD.get(GiftC.STORE_KEY) or {}
+            end
+        end
+        local allowed
+        if #gCfg.recipients > 0 then
+            allowed = {}
+            for _, nm in ipairs(gCfg.recipients) do allowed[nm:lower()] = true end
+        end
+        local gifts = {}
+        local inv = CD.get("inventory") or {}
+        for _, cat in ipairs({ "toys", "gifts" }) do
+            for _, it in pairs(inv[cat] or {}) do
+                if GiftC.GIFT_MULTIPLIERS[it.kind] then gifts[#gifts + 1] = it end
+            end
+        end
+        table.sort(gifts, function(a, b) return GiftC.GIFT_MULTIPLIERS[a.kind] > GiftC.GIFT_MULTIPLIERS[b.kind] end)
+        for _, pl in ipairs(Players:GetPlayers()) do
+            if #gifts == 0 then break end
+            if pl ~= LP and not (store.given_to or {})[tostring(pl.UserId)] and (not allowed or allowed[pl.Name:lower()]) then
+                local it = table.remove(gifts, 1)
+                local ok, res = withTimeout(15, GiftNet.GiveGift.invoke_server_async, GiftNet.GiveGift, { recipient_user_id = pl.UserId, item_unique = it.unique })
+                log("xmas", "gift %s -> %s (+%s GB)", tostring(it.kind), pl.Name, tostring(type(res) == "table" and res.gingerbread or "?"))
+                task.wait(1.2)
+                store = CD.get(GiftC.STORE_KEY) or {}
+            end
+        end
+    end
+
+    function X.microPos()
+        local s = workspace:FindFirstChild("InteriorsStreamed")
+        local m26 = s and s:FindFirstChild("MainMap!Winter26")
+        local af = m26 and m26:FindFirstChild("Areas", true)
+        if okMMA and af then
+            local okC, list = pcall(MMAreas.collect, af)
+            if okC and type(list) == "table" and list[1] and list[1].cframe then return list[1].cframe.Position end
+        end
+        return RINK_POS
+    end
+
+    function X.tick()
+        local cfg = CONFIG.winter2026
+        if cfg.microMoments and okMN and #mmQueue > 0 then
+            while #mmQueue > 0 do
+                local d = table.remove(mmQueue, 1)
+                if not d._at or os.clock() - d._at < 30 then
+                    setBusy(true, "xmas:" .. tostring(d.kind))
+                    spawnManaged(function() pcall(playMoment, d); setBusy(false) end)
+                    return true
+                end
+            end
+        end
+        if cfg.gifting.enabled and okGN and okGC and okGR and os.clock() - X.lastGift > 120 then
+            X.lastGift = os.clock()
+            spawnManaged(function() pcall(giftTick) end)
+        end
+        if cfg.gingerbread and okIN and okPN then
+            local mgr = CD.get("winter_2026_ice_skating_manager")
+            local cyc = mgr and mgr.gingerbread_cycle_identifier
+            if cyc and cyc ~= X.lastCycle and os.clock() - X.lastSweepAt > 600 then
+                X.lastCycle, X.lastSweepAt = cyc, os.clock()
+                setBusy(true, "xmas:rink")
+                log("xmas", "rink cycle %s: sweeping", tostring(cyc))
+                spawnManaged(function()
+                    local done, why = rinkSweep()
+                    if not done then
+                        log("xmas", "rink skipped: %s (retry 1m)", tostring(why))
+                        X.lastSweepAt, X.lastCycle = os.clock() - 540, nil
+                    end
+                    setBusy(false)
+                end)
+                return true
+            end
+        end
+        return false
+    end
+
+    return X
+end)()
+
+-- ============================================================================
+--  BACKGROUND AUTO-CLAIMS  (Potions, Paychecks, Star Rewards, Dailies, Advent)
+-- ============================================================================
+spawnManaged(function()
+    local mods = RS.new.modules
+    local lastPay, lastStar, lastAdvent, lastDaily = nil, -1e9, nil, -1e9
+    local claimedDrop = {}
+    while alive() do
+        pcall(function()
+            -- 1. Age-Up Potion & Pet Progression Boxes
+            local boxes = CD.get("pet_progression_rewards_manager")
+            for petU, list in pairs(type(boxes) == "table" and boxes.boxes or {}) do
+                for boxU, drops in pairs(list) do
+                    for dropU, rew in pairs(drops) do
+                        if (claimedDrop[dropU] or 0) < os.clock() then
+                            claimedDrop[dropU] = os.clock() + 15
+                            asGame(function() R.get("PetAPI/ClaimProgressionReward"):FireServer(petU, boxU, dropU) end)
+                            log("reward", "claimed box drop %s", tostring(type(rew) == "table" and rew.kind or "?"))
+                        end
+                    end
+                end
+            end
+            if CONFIG.autoDailies then
+                -- 2. Playtime Payouts
+                local pay = CD.get("playtime_payouts_manager")
+                if type(pay) == "table" and pay.last_time and pay.last_time ~= lastPay then
+                    lastPay = pay.last_time
+                    asGame(function() R.get("PayAPI/Collect"):FireServer() end)
+                    log("daily", "collected playtime payout")
+                end
+                -- 3. Daily Star Rewards
+                local stars = CD.get("star_rewards_manager")
+                if type(stars) == "table" and not stars.claimed and os.clock() - lastStar > 300 then
+                    lastStar = os.clock()
+                    local okSR, SRNet = pcall(require, mods.StarRewards.StarRewardsNet)
+                    if okSR and SRNet and SRNet.Claim then
+                        asGame(SRNet.Claim.fire_server, SRNet.Claim)
+                        log("daily", "claimed daily star reward")
+                    end
+                end
+                -- 4. Advent Calendar
+                if CONFIG.winter2026.autoAdvent then
+                    local cyc, adv = CD.get("advent_calendar_cycle"), CD.get("winter_2026_advent_manager")
+                    local day = type(cyc) == "table" and tonumber(cyc.identifier) or nil
+                    if day and day ~= lastAdvent and type(adv) == "table" then
+                        if not table.find(adv.rewards_claimed or {}, day) then
+                            local okA = withTimeout(10, function() return R.get("WinterEventAPI/AdventCalendarTryTakeReward"):InvokeServer(day) end)
+                            log("xmas", "advent day %d -> %s", day, tostring(okA))
+                        end
+                        lastAdvent = day
+                    end
+                end
+                -- 5. Dailies & Tab Rewards
+                if os.clock() - lastDaily > 25 then
+                    lastDaily = os.clock()
+                    local okDN, DN = pcall(require, mods.Dailies.DailiesNetService)
+                    local dm = CD.get("dailies_manager")
+                    for tabKey, tab in pairs(okDN and type(dm) == "table" and dm.serialized_tabs or {}) do
+                        if type(tab) == "table" and not tab.reward_claimed then
+                            local done = 0
+                            for _, d in pairs(tab.active_dailies or {}) do
+                                local st = type(d) == "table" and d.state
+                                if (type(st) == "table" and st.steps_to_complete and (st.steps_completed or 0) >= st.steps_to_complete)
+                                    or (type(d) == "table" and d.completed and not d.claimed) then
+                                    done += 1
+                                end
+                            end
+                            if done > 0 then
+                                asGame(DN.try_to_claim_daily_rewards, tabKey)
+                                task.wait(0.8)
+                                asGame(DN.try_to_claim_tab_reward, tabKey)
+                                log("daily", "claimed dailies + tab in %s (%d complete)", tostring(tabKey), done)
+                            end
+                        end
+                    end
+                end
+            end
+        end)
+        task.wait(5)
+    end
+end)
+
+-- ============================================================================
+--  PARALLEL 2-LANE SCHEDULER  (Main Loop)
+-- ============================================================================
+-- Disconnect capture (status logging only; no auto-rejoin)
+setId(8)
+pcall(function()
+    trackConn(GuiService.ErrorMessageChanged:Connect(function(msg)
+        if msg == "" or M.fail then return end
+        local ok, code = pcall(GuiService.GetErrorCode, GuiService)
+        local name = ok and code.Name or ""
+        M.fail = { state = name:find("Kick") and "kicked" or "disconnected", message = msg }
+        log("err", "%s: %s", M.fail.state, msg)
+    end))
+end)
+
+-- Boot optimizer + initial furniture cache + main 1 Hz scheduler
+log("main", "unified god farm boot (lean=%s baby=%s maxPets=%d)", tostring(CONFIG.lean), tostring(CONFIG.babyFarm), CONFIG.maxPets)
+furnCacheIO(nil)
+local optRep = Opt.apply()
+log("opt", optRep)
+
+spawnManaged(function()
+    local cycle, homeTried = 0, false
+    while alive() do
+        cycle += 1
+        pcall(function()
+            if busy and busySince > 0 and os.clock() - busySince > 240 then
+                log("loop", "watchdog: %s > 240s, resetting busy", tostring(curWorld))
+                setBusy(false)
+            end
+            local list = getTargets()
+            if #list == 0 then M.status = "equipping pet..."; return end
+
+            -- Cache house furniture once per server via instant Unsubscribe+Subscribe (0.3s, zero IM.enter hang!)
+            if houseFurnCachedAt == 0 and not scanHouseFurnCache() and not homeTried and not busy then
+                homeTried = true
+                setBusy(true, "init:cache house")
+                spawnManaged(function()
+                    if goTo("housing", { house_owner = LP }) then task.wait(0.8); scanHouseFurnCache() end
+                    setBusy(false)
+                end)
+                return
+            end
+
+            if not busy then XmasMod.tick() end
+
+            local now = os.clock()
+            for sid, info in pairs(activeTargets) do
+                if info and now - info.since > 180 then activeTargets[sid] = nil; updateStatus() end
+            end
+
+            local perT, kindCnt = {}, {}
+            for idx, t in ipairs(list) do
+                local ok, ails = pcall(AilClient.get_ailments_for_pet, t.key)
+                if ok and type(ails) == "table" then
+                    perT[idx] = ails
+                    for _, a in pairs(ails) do
+                        if PRIORITY[a.kind] and (cooldown[t.slotId .. ":" .. a.kind] or 0) < now then
+                            kindCnt[a.kind] = (kindCnt[a.kind] or 0) + 1
+                        end
+                    end
+                end
+            end
+
+            -- LANE A: parallel per-target remote/furniture/instant workers
+            local worldMoving = busy and curWorld and (
+                curWorld == "xmas:rink" or curWorld == "lure:lightning bait"
+                or curWorld:find(":ride", 1, true) or curWorld:find(":walk", 1, true) or curWorld:find(":play", 1, true)
+            )
+            for idx, t in ipairs(list) do
+                if not activeTargets[t.slotId] and perT[idx] and not (worldMoving and t.who == "pet") then
+                    local bestA, bestR
+                    for _, a in pairs(perT[idx]) do
+                        if REMOTE_NEEDS[a.kind] and PRIORITY[a.kind] and (cooldown[t.slotId .. ":" .. a.kind] or 0) < now then
+                            local okRem = (not FURNITURE[a.kind] and a.kind ~= "bored")
+                                or ITEM_NEED[a.kind]
+                                or (houseFurnCachedAt > 0 and houseFurnCache[a.kind] ~= nil)
+                                or (a.kind == "dirty" and t.who == "pet")
+                            if okRem and (not bestA or PRIORITY[a.kind] < bestR) then bestA, bestR = a, PRIORITY[a.kind] end
+                        end
+                    end
+                    if bestA then
+                        activeTargets[t.slotId] = { label = t.tag .. ":" .. bestA.kind, since = now }
+                        updateStatus()
+                        log("need", "[parallel] %s start %s", t.tag, bestA.kind)
+                        spawnManaged(function()
+                            local ok, err = pcall(runNeed, t, bestA, true)
+                            if not ok then log("need", "laneA err: %s", tostring(err)) end
+                            activeTargets[t.slotId] = nil
+                            updateStatus()
+                        end)
+                    end
+                end
+            end
+
+            -- LANE B: world / location / movement / Lightning Dimension / MicroMoments / Void Park
+            if not busy then
+                local furnBusy = next(furnInUse) ~= nil
+                local bestT, bestA, bestR
+                for idx, t in ipairs(list) do
+                    for _, a in pairs(perT[idx] or {}) do
+                        local isWorld = not REMOTE_NEEDS[a.kind]
+                            or ((FURNITURE[a.kind] or a.kind == "bored") and not ITEM_NEED[a.kind]
+                                and not (houseFurnCachedAt > 0 and houseFurnCache[a.kind] ~= nil) and not (a.kind == "dirty" and t.who == "pet"))
+                        local blocked = furnBusy and (a.kind == "walk" or a.kind == "ride" or a.kind == "play")
+                        if isWorld and not blocked and PRIORITY[a.kind] and (cooldown[t.slotId .. ":" .. a.kind] or 0) < now then
+                            local shared = ((LOCATION[a.kind] or a.kind == "camping" or a.kind == "beach_party" or a.kind == "party_zone") and (kindCnt[a.kind] or 0) >= 2) and -0.5 or 0
+                            local r = PRIORITY[a.kind] + shared + (t.who == "baby" and 10 or 0)
+                            if not bestA or r < bestR then bestT, bestA, bestR = t, a, r end
+                        end
+                    end
+                end
+                if bestA then
+                    setBusy(true, bestT.tag .. ":" .. bestA.kind)
+                    log("need", "%s start %s", bestT.tag, bestA.kind)
+                    spawnManaged(function()
+                        local ok, err = pcall(runNeed, bestT, bestA, false)
+                        if not ok then log("need", "laneB err: %s", tostring(err)) end
+                        setBusy(false)
+                    end)
+                else
+                    -- Idle: farm Lightning Dimension 2h baits up to maxBaits!
+                    local ld = CONFIG.lightningDimension
+                    local maxB = ld and tonumber(ld.maxBaits) or 3
+                    if ld and ld.enabled and LureMod.okLD and not furnBusy and (maxB == 0 or LureMod.stock() < maxB) and now - LureMod.lastTry > 30 then
+                        LureMod.lastTry = now
+                        setBusy(true, "lure:lightning bait")
+                        log("lure", "idle -> farming Lightning 2h bait (stock=%d/%s)", LureMod.stock(), maxB == 0 and "inf" or tostring(maxB))
+                        spawnManaged(function() pcall(LureMod.farmBait); setBusy(false) end)
+                    else
+                        local r = hrp()
+                        local mmWin = CONFIG.winter2026.microMoments and (now - XmasMod.lastSweepAt < 50)
+                        if mmWin and serverLoc == "MainMap" then
+                            local spot = XmasMod.microPos()
+                            if spot and r and (r.Position - spot).Magnitude > 15 then r.CFrame = CFrame.new(spot + Vector3.new(0, 4, 0)) end
+                        elseif CONFIG.voidIdle and not furnBusy and r and (r.Position - VOID_POS).Magnitude > 60 then
+                            parkOnPlatform("__PotsVoidPlat", VOID_POS)
+                        end
+                        updateStatus()
+                    end
+                end
+            end
+
+            if cycle % 30 == 0 then
+                Opt.setFps()
+                pcall(collectgarbage, "step", 200)
+            end
+        end)
+        task.wait(1)
+    end
+end)
+
+-- ============================================================================
+--  PHONEMANAGER JSON TELEMETRY  (optional, lightweight 5s write)
+-- ============================================================================
+spawnManaged(function()
+    if not writefile then return end
+    pcall(makefolder, "phonemanager")
+    local beats = 0
+    trackConn(RunService.Heartbeat:Connect(function() beats += 1 end))
+    local firstPots
+    while alive() do
+        task.wait(5)
+        pcall(function()
+            local fps = beats // 5; beats = 0
+            local w = (CD.get("pet_char_wrappers") or {})[1]
+            local pet = w and ((CD.get("inventory") or {}).pets or {})[w.pet_unique]
+            local p = pet and pet.properties or {}
+            local pots = ownedCount("food", "pet_age_potion")
+            firstPots = firstPots or pots
+            local up = math.max(os.time() - M.started, 1)
+            local perHour = math.floor(M.petDone / up * 3600)
+            writefile("phonemanager/status-" .. LP.Name .. ".json", HttpService:JSONEncode({
+                v = 1, user = LP.Name, userId = LP.UserId, placeId = game.PlaceId, jobId = game.JobId,
+                started = M.started, ts = os.time(),
+                state = M.fail and M.fail.state or (LP.Character and "farming" or "loading"),
+                ok = M.fail == nil, message = M.fail and M.fail.message or "All good",
+                activity = M.fail and M.fail.state or M.status,
+                fps = fps, memMb = math.floor(Stats:GetTotalMemoryUsageMb()),
+                stats = {
+                    { label = "Age potions", value = tostring(pots) },
+                    { label = "Pet needs/h", value = tostring(perHour) },
+                    { label = "Bucks", value = tostring(readBucks()) },
+                    { label = "Gingerbread", value = tostring(readGB()) },
+                    { label = "Lure", value = tostring(M.lureState) },
+                },
+            }))
+        end)
+    end
+end)
+
+-- ============================================================================
+--  SLEEK MINIMAL OVERLAY UI  (gethui(), RightControl toggles, dirty-checked)
+-- ============================================================================
+local overlayGui
+if CONFIG.showUI then
+    spawnManaged(function()
+        setId(8)
+        local holder = (gethui and select(2, pcall(gethui))) or game:GetService("CoreGui")
+        for _, oldName in ipairs({ "AdoptMeFarm", "pots" }) do
+            local old = holder:FindFirstChild(oldName)
+            if old then pcall(function() old:Destroy() end) end
+        end
+        local C = {
+            bg = Color3.fromRGB(12, 12, 16), card = Color3.fromRGB(24, 24, 32),
+            text = Color3.fromRGB(245, 242, 238), dim = Color3.fromRGB(150, 150, 165),
+            pink = Color3.fromRGB(236, 77, 124), green = Color3.fromRGB(90, 215, 140),
+            gold = Color3.fromRGB(255, 195, 75),
+        }
+        local function mk(cls, props, parent)
+            local i = Instance.new(cls)
+            for k, v in pairs(props) do i[k] = v end
+            i.Parent = parent
+            return i
+        end
+        local gui = mk("ScreenGui", { Name = "AdoptMeFarm", IgnoreGuiInset = true, ResetOnSpawn = false, DisplayOrder = 1e6 }, holder)
+        overlayGui = gui
+        local bg = mk("Frame", { BackgroundColor3 = C.bg, BorderSizePixel = 0, Size = UDim2.fromScale(1, 1) }, gui)
+        local wrap = mk("Frame", { BackgroundTransparency = 1, AnchorPoint = Vector2.new(0.5, 0.5), Position = UDim2.fromScale(0.5, 0.5), Size = UDim2.new(0.88, 0, 0.82, 0) }, bg)
+
+        local hdr = mk("TextLabel", { BackgroundTransparency = 1, Size = UDim2.new(1, 0, 0.08, 0), Font = Enum.Font.GothamBold, TextScaled = true, TextXAlignment = Enum.TextXAlignment.Left, TextColor3 = C.text, Text = LP.Name .. "  |  UNIFIED GOD FARM" }, wrap)
+        local sub = mk("TextLabel", { BackgroundTransparency = 1, Position = UDim2.new(0, 0, 0.085, 0), Size = UDim2.new(1, 0, 0.055, 0), Font = Enum.Font.GothamMedium, TextScaled = true, TextXAlignment = Enum.TextXAlignment.Left, TextColor3 = C.pink, Text = "Starting..." }, wrap)
+
+        local function card(x, y, w, h, title, valColor)
+            local f = mk("Frame", { BackgroundColor3 = C.card, BorderSizePixel = 0, Position = UDim2.fromScale(x, y), Size = UDim2.fromScale(w, h) }, wrap)
+            mk("UICorner", { CornerRadius = UDim.new(0, 14) }, f)
+            mk("UIStroke", { Color = Color3.new(1, 1, 1), Transparency = 0.88, Thickness = 1.2 }, f)
+            mk("TextLabel", { BackgroundTransparency = 1, Position = UDim2.fromScale(0.06, 0.08), Size = UDim2.fromScale(0.88, 0.2), Font = Enum.Font.GothamBold, TextScaled = true, TextXAlignment = Enum.TextXAlignment.Left, TextColor3 = C.dim, Text = title }, f)
+            local v = mk("TextLabel", { BackgroundTransparency = 1, Position = UDim2.fromScale(0.06, 0.3), Size = UDim2.fromScale(0.88, 0.42), Font = Enum.Font.GothamBlack, TextScaled = true, TextXAlignment = Enum.TextXAlignment.Left, TextColor3 = valColor, Text = "-" }, f)
+            local s = mk("TextLabel", { BackgroundTransparency = 1, Position = UDim2.fromScale(0.06, 0.74), Size = UDim2.fromScale(0.88, 0.2), Font = Enum.Font.Gotham, TextScaled = true, TextXAlignment = Enum.TextXAlignment.Left, TextColor3 = C.dim, Text = "" }, f)
+            return f, v, s
+        end
+
+        local potCard, potVal, potSub = card(0,    0.17, 0.485, 0.36, "AGE-UP POTIONS", C.pink)
+        local _,       buxVal, buxSub = card(0.515, 0.17, 0.485, 0.36, "BUCKS", C.green)
+        local _,       gbVal,  gbSub  = card(0,    0.56, 0.485, 0.34, "GINGERBREAD (WINTER 2026)", C.gold)
+        local _,       lurVal, lurSub = card(0.515, 0.56, 0.485, 0.34, "LURE & PERFORMANCE", C.text)
+
+        local track = mk("Frame", { BackgroundColor3 = C.text, BackgroundTransparency = 0.88, BorderSizePixel = 0, Position = UDim2.fromScale(0.06, 0.92), Size = UDim2.fromScale(0.88, 0.05) }, potCard)
+        local fill  = mk("Frame", { BackgroundColor3 = C.pink, BorderSizePixel = 0, Size = UDim2.fromScale(0, 1) }, track)
+        mk("UICorner", { CornerRadius = UDim.new(1, 0) }, track)
+        mk("UICorner", { CornerRadius = UDim.new(1, 0) }, fill)
+
+        local foot = mk("TextLabel", { BackgroundTransparency = 1, Position = UDim2.fromScale(0, 0.93), Size = UDim2.fromScale(1, 0.06), Font = Enum.Font.Code, TextScaled = true, TextXAlignment = Enum.TextXAlignment.Left, TextColor3 = C.dim, Text = "" }, wrap)
+
+        -- Touch-friendly Hide/Show pill for iPhone + RightControl shortcut on PC
+        local toggleBtn = mk("TextButton", {
+            BackgroundColor3 = C.card, BorderSizePixel = 0, AnchorPoint = Vector2.new(1, 0),
+            Position = UDim2.new(1, -12, 0, 12), Size = UDim2.fromOffset(72, 28),
+            Font = Enum.Font.GothamBold, TextSize = 13, TextColor3 = C.text, Text = "HIDE UI", ZIndex = 10,
+        }, gui)
+        mk("UICorner", { CornerRadius = UDim.new(0, 8) }, toggleBtn)
+        mk("UIStroke", { Color = Color3.new(1, 1, 1), Transparency = 0.8, Thickness = 1 }, toggleBtn)
+        local function togglePanel()
+            bg.Visible = not bg.Visible
+            toggleBtn.Text = bg.Visible and "HIDE UI" or "SHOW UI"
+        end
+        trackConn(toggleBtn.MouseButton1Click:Connect(togglePanel))
+        trackConn(game:GetService("UserInputService").InputBegan:Connect(function(inp)
+            if inp.KeyCode == Enum.KeyCode.RightControl then togglePanel() end
+        end))
+
+        local function comma(n) return tostring(math.floor(n or 0)):reverse():gsub("(%d%d%d)", "%1,"):reverse():gsub("^,", "") end
+        local function setTxt(lbl, txt) if lbl.Text ~= txt then lbl.Text = txt end end
+
+        local firstP, firstB, firstG
+        log("ui", "panel up")
+        while alive() do
+            pcall(function()
+                setId(2)
+                local pots, bucks, gb = ownedCount("food", "pet_age_potion"), readBucks(), readGB()
+                local w = (CD.get("pet_char_wrappers") or {})[1]
+                local pet = w and ((CD.get("inventory") or {}).pets or {})[w.pet_unique]
+                local p = pet and pet.properties or {}
+                setId(8)
+
+                firstP = firstP or pots; firstB = firstB or bucks; firstG = firstG or gb
+                local up = math.max(os.time() - M.started, 1)
+                local grown = (tonumber(p.age) or 0) >= 6
+                local xp = tonumber(p.xp) or 0
+                local luaMb = math.floor(gcinfo() / 1024)
+                local totMb = math.floor(Stats:GetTotalMemoryUsageMb())
+
+                setTxt(hdr, string.format("%s  |  Uptime %02d:%02d:%02d  |  Needs %d (pet %d, baby %d)",
+                    LP.Name, up // 3600, up % 3600 // 60, up % 60, M.done, M.petDone, M.babyDone))
+                setTxt(sub, "Task: " .. (M.fail and (M.fail.state .. ": " .. M.fail.message) or M.status))
+                setTxt(potVal, comma(pots))
+                setTxt(potSub, grown and string.format("+%d run | %s F%d (%d/3000 XP)", pots - firstP, tostring(pet and pet.kind or "-"), tonumber(p.friendship_level) or 0, xp)
+                    or string.format("+%d run | %s age %s/6", pots - firstP, tostring(pet and pet.kind or "-"), tostring(p.age or "?")))
+                fill.Size = UDim2.fromScale(grown and math.clamp(xp / 3000, 0, 1) or 0, 1)
+                setTxt(buxVal, "$" .. comma(bucks))
+                setTxt(buxSub, string.format("+%s this run (%d/h)", comma(bucks - firstB), math.floor((bucks - firstB) / up * 3600)))
+                setTxt(gbVal, comma(gb))
+                setTxt(gbSub, string.format("+%s this run (%s/h)", comma(gb - firstG), comma((gb - firstG) / up * 3600)))
+                setTxt(lurVal, M.lureState)
+                setTxt(lurSub, string.format("RAM %d MB | Lua %d MB | 3 FPS locked", totMb, luaMb))
+                setTxt(foot, "last: " .. M.lastLine .. "  (RightCtrl hides UI)")
+            end)
+            task.wait(CONFIG.uiRefresh)
+        end
+        pcall(function() gui:Destroy() end)
+    end)
+end
+
+-- ============================================================================
+--  CLEAN STOPPER
+-- ============================================================================
+G.__potsFarmStop = function()
+    running = false
+    G.__potsFarm = false
+    G.AM_RUN = (G.AM_RUN or 0) + 1
+    setBusy(false)
+    table.clear(activeTargets)
+    table.clear(furnInUse)
+    table.clear(cooldown)
+    table.clear(foodInUse)
+    for _, c in ipairs(managedConns) do disconnectConn(c) end
+    table.clear(managedConns)
+    local me = coroutine.running()
+    for co in pairs(managedThreads) do if co ~= me then pcall(task.cancel, co) end end
+    table.clear(managedThreads)
+    pcall(Opt.revert)
+    for _, pname in ipairs({ "__PotsVoidPlat", "__PotsCampPlat", "__PotsBeachPlat", "__PotsPartyPlat" }) do
+        local p = workspace:FindFirstChild(pname)
+        if p then pcall(function() p:Destroy() end) end
+    end
+    if overlayGui then pcall(function() overlayGui:Destroy() end) end
+    log("main", "stopped")
+end
