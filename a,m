@@ -595,10 +595,12 @@ local Opt = (function()
             end
         end
         O.conns[#O.conns + 1] = LP.Idled:Connect(function()
+            setId(8)
             pcall(function()
                 local vu = game:GetService("VirtualUser")
                 vu:CaptureController(); vu:ClickButton2(Vector2.zero)
             end)
+            setId(2)
         end)
 
         -- Void Camera (3D ON = flat Internal RAM, near-0% GPU) OR 3D-off if explicitly opted in
@@ -3212,6 +3214,14 @@ spawnManaged(function()
                 for k, exp in pairs(cooldown) do if exp < now then cooldown[k] = nil end end
                 for k, exp in pairs(foodInUse) do if exp < now then foodInUse[k] = nil end end
                 for k, exp in pairs(equipFailed) do if exp < now then equipFailed[k] = nil end end
+                if cycle % 300 == 0 then
+                    setId(8)
+                    pcall(function()
+                        local vu = game:GetService("VirtualUser")
+                        vu:CaptureController(); vu:ClickButton2(Vector2.zero)
+                    end)
+                    setId(2)
+                end
                 if cycle % 300 == 0 and not busy then
                     if houseFurnCachedAt > 0 then Opt.purgeHouseInteriors() end
                     pcall(collectgarbage, "collect")
