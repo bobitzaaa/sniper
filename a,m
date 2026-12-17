@@ -151,9 +151,7 @@ end
 
 local function asGame(fn, ...)
     setId(2)
-    local r = table.pack(pcall(fn, ...))
-    setId(8)
-    return table.unpack(r, 1, r.n)
+    return pcall(fn, ...)
 end
 
 local function withTimeout(sec, fn, ...)
@@ -162,7 +160,6 @@ local function withTimeout(sec, fn, ...)
     local co = spawnManaged(function()
         setId(2)
         ok, a, b = pcall(fn, table.unpack(args, 1, args.n))
-        setId(8)
         done = true
     end)
     local t0 = os.clock()
@@ -232,7 +229,6 @@ local AilClient = require(AilDir.AilmentsClient)
 local AFH       = require(AilDir.Helpers.AilmentsFurnitureHelper)
 local MysteryH  = require(AilDir.Helpers.MysteryHelper)
 local okUH, UseHelper = asGame(require, AilDir.Helpers.UseItemHelper)
-setId(8)
 
 -- ============================================================================
 --  iPHONE 8 ULTRA-LOW-RAM OPTIMIZER  (self-contained closure)
@@ -270,19 +266,21 @@ local Opt = (function()
     end
 
     function O.setFps(fps)
-        setId(8)
         local target = tonumber(fps) or O.baseFps or 3
         O.curFps = (target ~= O.baseFps) and target or nil
+        setId(8)
         if typeof(setfpscap) == "function" then pcall(setfpscap, target) end
         pcall(function() settings().Rendering.FramerateCap = target end)
+        setId(2)
     end
     function O.restoreFps() O.curFps = nil; O.setFps(O.baseFps) end
 
     function O.setStream(radius)
         if radius and typeof(sethiddenproperty) == "function" then
-            setId(8)
             O.curStream = (radius ~= O.baseStream) and radius or nil
+            setId(8)
             pcall(sethiddenproperty, workspace, "StreamingTargetRadius", radius)
+            setId(2)
         end
     end
     function O.restoreStream() O.curStream = nil; O.setStream(O.baseStream) end
@@ -534,7 +532,7 @@ local Opt = (function()
                 "CRYPT_PIECES", "Hauntlet", "OpeningShowFloats", "CursedMirror", "PetPenPlots",
                 "ThreeDFontFolders", "ProphuntPropCandidates", "Spotlight", "Summerfest2025",
                 "Winter2026PetPenTree", "StrawberryBatDragonNest", "TradeHubBalloon",
-                "WherebearMinigame", "Dummy", "UGCDummyTemplate", "HatchAnimations", "Halloween2025",
+                "WherebearMinigame", "HatchAnimations", "Halloween2025",
                 "Journey", "Meteor", "OxBoxRig", "GiftDropperCopter", "Winter2023HareBoxRig",
                 "Springfest2025", "Halloween2023ScarecrowBoxRig", "Halloween2025SpiderBoxRig",
                 "CountSlothula", "MannequinBase", "Taxi",
@@ -623,6 +621,7 @@ local Opt = (function()
             renderMode = "voidCam"
         end
 
+        setId(2)
         pcall(collectgarbage, "collect")
         return string.format("god (%s fps=%d stream=%d ui-%d purge-%d rs-%d)", renderMode, O.baseFps, O.baseStream, uiHidden, purged, rsTrim)
     end
@@ -637,6 +636,7 @@ local Opt = (function()
         pcall(function() RunService:Set3dRenderingEnabled(true) end)
         O.pauseVoidCam(true)
         pcall(StarterGui.SetCoreGuiEnabled, StarterGui, Enum.CoreGuiType.All, true)
+        setId(2)
     end
 
     return O
@@ -2305,7 +2305,6 @@ local XmasMod = (function()
                     end
                 elseif ph == "Arrived" then
                     pcall(WTOver.set_aim, nil)
-                    Opt.restoreStream()
                     restoreWildernessOccupants()
                 end
                 task.wait(0.2)
@@ -2930,12 +2929,15 @@ setId(8)
 pcall(function()
     trackConn(GuiService.ErrorMessageChanged:Connect(function(msg)
         if msg == "" or M.fail then return end
+        setId(8)
         local ok, code = pcall(GuiService.GetErrorCode, GuiService)
+        setId(2)
         local name = ok and code.Name or ""
         M.fail = { state = name:find("Kick") and "kicked" or "disconnected", message = msg }
         log("err", "%s: %s", M.fail.state, msg)
     end))
 end)
+setId(2)
 
 -- Boot main 1 Hz scheduler first, then apply Opt.apply() AFTER character spawns + 3s (critical on iPhone 8 so 3 FPS never chokes intro/spawn!)
 log("main", "unified god farm boot (lean=%s baby=%s maxPets=%d)", tostring(CONFIG.lean), tostring(CONFIG.babyFarm), CONFIG.maxPets)
@@ -3205,7 +3207,7 @@ spawnManaged(function()
 
             if cycle % 30 == 0 then
                 if not busy then Opt.setFps() end
-                if not CONFIG.disable3D then pcall(RunService.Set3dRenderingEnabled, RunService, true) end
+                if not CONFIG.disable3D then setId(8); pcall(RunService.Set3dRenderingEnabled, RunService, true); setId(2) end
                 setId(2)
                 for k, exp in pairs(cooldown) do if exp < now then cooldown[k] = nil end end
                 for k, exp in pairs(foodInUse) do if exp < now then foodInUse[k] = nil end end
@@ -3349,24 +3351,25 @@ if CONFIG.showUI then
         local function comma(n) return tostring(math.floor(n or 0)):reverse():gsub("(%d%d%d)", "%1,"):reverse():gsub("^,", "") end
         local function setTxt(lbl, txt) if lbl.Text ~= txt then lbl.Text = txt end end
 
+        setId(2)
         local firstP, firstB, firstG
         log("ui", "panel up")
         while alive() do
             pcall(function()
-                setId(2)
                 local pots, bucks, gb = ownedCount("food", "pet_age_potion"), readBucks(), readGB()
-                setId(8)
 
                 firstP = firstP or pots; firstB = firstB or bucks; firstG = firstG or gb
                 local up = math.max(os.time() - M.started, 0)
+                setId(8)
                 setTxt(buxLbl, "+" .. comma(math.max(0, bucks - firstB)))
                 setTxt(potLbl, "+" .. comma(math.max(0, pots - firstP)))
                 setTxt(gbLbl,  "+" .. comma(math.max(0, gb - firstG)))
                 setTxt(upLbl,  string.format("%dh %02dm", up // 3600, (up % 3600) // 60))
+                setId(2)
             end)
             task.wait(CONFIG.uiRefresh)
         end
-        pcall(function() gui:Destroy() end)
+        setId(8); pcall(function() gui:Destroy() end); setId(2)
     end)
 end
 
