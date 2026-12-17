@@ -94,9 +94,22 @@ do
     if okPM and type(pm) == "table" then
         if pm.ADOPTME_LEAN ~= nil then CONFIG.lean = pm.ADOPTME_LEAN == true end
         if pm.ADOPTME_RENDER ~= nil then CONFIG.disable3D = (pm.ADOPTME_RENDER == false) and CONFIG.disable3D end
+        if pm.ADOPTME_WILDLIFE_TOUR ~= nil then CONFIG.winter2026.wildlifeTour = pm.ADOPTME_WILDLIFE_TOUR == true end
     end
     if type(G.ADOPTME_CONFIG) == "table" then
-        for k, v in pairs(G.ADOPTME_CONFIG) do CONFIG[k] = v end
+        for k, v in pairs(G.ADOPTME_CONFIG) do
+            if k == "winter2026" and type(v) == "table" and type(CONFIG.winter2026) == "table" then
+                for wk, wv in pairs(v) do
+                    if type(wv) == "table" and type(CONFIG.winter2026[wk]) == "table" then
+                        for gk, gv in pairs(wv) do CONFIG.winter2026[wk][gk] = gv end
+                    else
+                        CONFIG.winter2026[wk] = wv
+                    end
+                end
+            else
+                CONFIG[k] = v
+            end
+        end
     end
     CONFIG.idleFps = 3
     CONFIG.activeFps = 3
@@ -398,7 +411,7 @@ local Opt = (function()
             AchievementsApp = true, ShopApp = true, FamilyApp = true, FriendsApp = true, TaxiApp = true,
             PromosApp = true, TickerApp = true, EventPopupApp = true,
             MockFocusPetApp = true, HouseChooserApp = true,
-            BucksPurchaseApp = true, AltCurrencyPurchaseApp = true, CodeRedemptionApp = true,
+            CodeRedemptionApp = true,
             MerchantApp = true, JackboxRewardApp = true,
         }
         local pg = LP:FindFirstChild("PlayerGui")
@@ -560,7 +573,7 @@ local Opt = (function()
         local rsTrim = 0
         if typeof(getconnections) == "function" then
             if debug and debug.info then
-                for _, sig in ipairs({ RunService.RenderStepped, RunService.Heartbeat, RunService.Stepped, RunService.PostSimulation }) do
+                for _, sig in ipairs({ RunService.PreRender, RunService.RenderStepped, RunService.Heartbeat, RunService.Stepped, RunService.PostSimulation }) do
                     local okC, conns = pcall(getconnections, sig)
                     for _, c in ipairs(okC and conns or {}) do
                         if c.Enabled and c.LuaConnection and c.Function then
@@ -646,7 +659,7 @@ if CONFIG.cleanOthers then
         end
     end))
     spawnManaged(function()
-        local okPEM, PEM = pcall(Fsys, "PetEntityManager")
+        local okPEM, PEM = asGame(Fsys, "PetEntityManager")
         while alive() do
             task.wait(10)
             pcall(function()
@@ -816,7 +829,7 @@ local function scanHouseFurnCache()
     local tM = os.clock()
     repeat
         local ubCnt = 0
-        pcall(function()
+        asGame(function()
             for _, m in pairs(Fsys("FurnitureModelTracker").get_furniture_models_list() or {}) do
                 if typeof(m) == "Instance" and m:IsA("Model") then
                     local u = tostring(m:GetAttribute("furniture_unique") or m.Name)
@@ -1759,8 +1772,8 @@ end
 -- ============================================================================
 local LureMod = (function()
     local LM = { lastTry = -1e9 }
-    local okLN, LuresNet = pcall(require, RS.new.modules.Lures.LuresNet)
-    local okLDN, LDNet   = pcall(require, RS.SharedModules.ContentPacks.LightningDimension2026.Game.LightningDimensionNet)
+    local okLN, LuresNet = asGame(require, RS.new.modules.Lures.LuresNet)
+    local okLDN, LDNet   = asGame(require, RS.SharedModules.ContentPacks.LightningDimension2026.Game.LightningDimensionNet)
     LM.okLD = okLDN
     local PILE_POS = Vector3.new(-2892.203, 7006.481, -5825.691)
     local BORE_U   = "f-2"
@@ -1909,19 +1922,20 @@ end)()
 -- ============================================================================
 local XmasMod = (function()
     local X = { lastSweepAt = -1e9, sweepDoneAt = -1e9, lastMMAt = -1e9, mmCappedUntil = -1e9, mmCycleCount = 0, mmDoneCycle = G.__potsLastMMCycle, cachedMicroPos = G.__potsMicroPos, lastCycle = G.__potsLastRinkCycle, lastWTId = G.__potsLastWTId, lastGift = -1e9 }
-    local okIN, IceNet   = pcall(require, RS.SharedModules.ContentPacks.Winter2026.Game.IceSkating.IceSkatingNet)
-    local okPN, PilesNet = pcall(require, RS.new.modules.CurrencyPiles.CurrencyPilesNet)
-    local okGN, GiftNet  = pcall(require, RS.new.modules.ChristmasGifting.ChristmasGiftingNet)
-    local okGC, GiftC    = pcall(require, RS.new.modules.ChristmasGifting.ChristmasGiftingConstants)
-    local okGR, GiftRules= pcall(require, RS.new.modules.ChristmasGifting.ChristmasGiftingRules)
-    local okMN, MMNet    = pcall(require, RS.SharedModules.ContentPacks.Winter2026.Game.MicroMoments.MicroMomentNet)
-    local okMMA, MMAreas = pcall(require, RS.SharedModules.ContentPacks.Winter2026.Game.MicroMoments.MicroMomentAreas)
-    local okWTG, WTClient = pcall(require, RS.SharedModules.ContentPacks.Winter2026.Game.WildlifeTour.WildlifeTourGameClient)
-    local okWTO, WTOver   = pcall(require, RS.SharedModules.ContentPacks.Winter2026.Game.WildlifeTour.WildlifeTourTestOverrides)
-    local okWTS, WTScor   = pcall(require, RS.SharedModules.ContentPacks.Winter2026.Game.WildlifeTour.WildlifeTourScoring)
-    local okWTW, WTWild   = pcall(require, RS.SharedModules.ContentPacks.Winter2026.Game.WildlifeTour.WildlifeTourWildPet)
-    local okWTP, WTPost   = pcall(require, RS.SharedModules.ContentPacks.Winter2026.Game.WildlifeTour.WildlifeTourPostGame)
-    local okWTL, WTLiveOps = pcall(Fsys, "LiveOpsTime")
+    local okIN, IceNet   = asGame(require, RS.SharedModules.ContentPacks.Winter2026.Game.IceSkating.IceSkatingNet)
+    local okPN, PilesNet = asGame(require, RS.new.modules.CurrencyPiles.CurrencyPilesNet)
+    local okGN, GiftNet  = asGame(require, RS.new.modules.ChristmasGifting.ChristmasGiftingNet)
+    local okGC, GiftC    = asGame(require, RS.new.modules.ChristmasGifting.ChristmasGiftingConstants)
+    local okGR, GiftRules= asGame(require, RS.new.modules.ChristmasGifting.ChristmasGiftingRules)
+    local okMN, MMNet    = asGame(require, RS.SharedModules.ContentPacks.Winter2026.Game.MicroMoments.MicroMomentNet)
+    local okMMA, MMAreas = asGame(require, RS.SharedModules.ContentPacks.Winter2026.Game.MicroMoments.MicroMomentAreas)
+    local okWTG, WTClient = asGame(require, RS.SharedModules.ContentPacks.Winter2026.Game.WildlifeTour.WildlifeTourGameClient)
+    local okWTO, WTOver   = asGame(require, RS.SharedModules.ContentPacks.Winter2026.Game.WildlifeTour.WildlifeTourTestOverrides)
+    local okWTS, WTScor   = asGame(require, RS.SharedModules.ContentPacks.Winter2026.Game.WildlifeTour.WildlifeTourScoring)
+    local okWTW, WTWild   = asGame(require, RS.SharedModules.ContentPacks.Winter2026.Game.WildlifeTour.WildlifeTourWildPet)
+    local okWTP, WTPost   = asGame(require, RS.SharedModules.ContentPacks.Winter2026.Game.WildlifeTour.WildlifeTourPostGame)
+    local okWTA, WTAlbum  = asGame(require, RS.SharedModules.ContentPacks.Winter2026.Game.WildlifeTour.WildlifeTourAlbum)
+    local okWTL, WTLiveOps = asGame(Fsys, "LiveOpsTime")
     local RINK_PILE = "winter_2026_ice_skating_pile"
 
     -- If an older script stripped MinigameInGameApp before reload, provide a safe headless shim so Features.InGameHud never throws
@@ -1942,6 +1956,42 @@ local XmasMod = (function()
         end
     end
 
+    -- Skip full-res cosmetic CaptureService screenshots on lean/iOS (shoot() still calls send_photo when pcall fails)
+    local function patchWTCapture()
+        if not (CONFIG.lean and debug and debug.getupvalues and debug.setupvalue) or G.__wtRealCapture then return end
+        local okCS, capSvc = pcall(game.GetService, game, "CaptureService")
+        if not (okCS and capSvc) then return end
+        local stub = { TakeScreenshotCaptureAsync = function() error("lean_skip", 0) end }
+        local seen, queue = {}, {}
+        local function push(fn, depth)
+            if type(fn) == "function" and depth <= 3 and not seen[fn] then
+                seen[fn] = true
+                queue[#queue + 1] = { fn, depth }
+            end
+        end
+        push(G.__wtRealInit, 0)
+        for _, v in pairs(WTClient) do push(v, 0) end
+        local head = 1
+        while head <= #queue do
+            local item = queue[head]; head += 1
+            local fn, depth = item[1], item[2]
+            local okU, ups = pcall(debug.getupvalues, fn)
+            if okU and type(ups) == "table" then
+                for idx, val in pairs(ups) do
+                    if typeof(val) == "Instance" and val == capSvc then
+                        if pcall(debug.setupvalue, fn, idx, stub) then
+                            G.__wtRealCapture = { fn = fn, idx = idx, val = capSvc }
+                            log("xmas", "wildlife_tour: stubbed CaptureService (lean RAM)")
+                            return
+                        end
+                    elseif type(val) == "function" then
+                        push(val, depth + 1)
+                    end
+                end
+            end
+        end
+    end
+
     -- Hook WildlifeTourGameClient.init to observe the active ride instance & release Void Camera BEFORE init caches FieldOfView!
     local activeWT = nil
     if okWTG and okWTO and type(WTClient) == "table" and type(WTClient.init) == "function" then
@@ -1950,6 +2000,7 @@ local XmasMod = (function()
         WTClient.init = function(self, ...)
             if alive() and CONFIG.winter2026.wildlifeTour then
                 activeWT = self
+                pcall(patchWTCapture)
                 pcall(Opt.pauseVoidCam, true)
             end
             return realInit(self, ...)
@@ -1982,7 +2033,7 @@ local XmasMod = (function()
                 pcall(task.cancel, stuckTh)
                 task.wait(0.45)
             end
-            local okMP, MP = pcall(require, RS.new.modules.Minigame.MinigameParticipation)
+            local okMP, MP = asGame(require, RS.new.modules.Minigame.MinigameParticipation)
             if okMP and MP and MP.get(LP) and (not WTOver.probe or WTOver.probe() == nil) then
                 pcall(MP._set, LP, nil)
             end
@@ -2271,9 +2322,11 @@ local XmasMod = (function()
         end)
         pcall(WTOver.set_aim, nil)
         activeWT = nil
+        if okWTA and type(WTAlbum) == "table" and type(WTAlbum.clear) == "function" then pcall(WTAlbum.clear) end
         Opt.pauseVoidCam(false)
         Opt.restoreStream()
         Opt.restoreFps()
+        pcall(collectgarbage, "collect")
         -- Restore Babies team (Holiday Pix ForcedState switches to Parents), free WinterWildernessInterior RAM, return to MainMap void park
         if alive() then
             if CONFIG.babyFarm and CD.get("team") ~= "Babies" then
@@ -2454,7 +2507,8 @@ local XmasMod = (function()
 
     local function rinkRoot()
         local s = workspace:FindFirstChild("InteriorsStreamed")
-        return s and s:FindFirstChild("Winter2026IceSkating", true)
+        local m26 = s and s:FindFirstChild("MainMap!Winter26")
+        return m26 and m26:FindFirstChild("Winter2026IceSkating", true)
     end
 
     local function rinkSweep()
@@ -2615,6 +2669,10 @@ local XmasMod = (function()
                     return true
                 end
                 return false, "no spots loaded"
+            end
+            if gained == 0 and srvCapCount < 80 then
+                log("xmas", "rink: %d spots in %d hops, +0 GB (interior=%s srvCap=%d) -> retrying", sent, hops, tostring(interior), srvCapCount)
+                return false, "0 GB gained"
             end
             log("xmas", "rink: %d spots in %d hops, +%d GB -> GB %d", sent, hops, gained, readGB())
             return true
@@ -2779,7 +2837,7 @@ spawnManaged(function()
                 local stars = CD.get("star_rewards_manager")
                 if type(stars) == "table" and not stars.claimed and os.clock() - lastStar > 300 then
                     lastStar = os.clock()
-                    local okSR, SRNet = pcall(require, mods.StarRewards.StarRewardsNet)
+                    local okSR, SRNet = asGame(require, mods.StarRewards.StarRewardsNet)
                     if okSR and SRNet and SRNet.Claim then
                         asGame(SRNet.Claim.fire_server, SRNet.Claim)
                         log("daily", "claimed daily star reward")
@@ -2800,7 +2858,7 @@ spawnManaged(function()
                 -- 5. Dailies & Tab Rewards
                 if os.clock() - lastDaily > 25 then
                     lastDaily = os.clock()
-                    local okDN, DN = pcall(require, mods.Dailies.DailiesNetService)
+                    local okDN, DN = asGame(require, mods.Dailies.DailiesNetService)
                     local dm = CD.get("dailies_manager")
                     for tabKey, tab in pairs(okDN and type(dm) == "table" and dm.serialized_tabs or {}) do
                         if type(tab) == "table" and not tab.reward_claimed then
@@ -3081,7 +3139,7 @@ spawnManaged(function()
                         local isWorld = not REMOTE_NEEDS[a.kind]
                             or ((FURNITURE[a.kind] or a.kind == "bored") and not ITEM_NEED[a.kind]
                                 and not (houseFurnCachedAt > 0 and houseFurnCache[a.kind] ~= nil) and not (a.kind == "dirty" and t.who == "pet"))
-                        local slowForWT = wtSoon and (a.kind == "camping" or a.kind == "beach_party" or a.kind == "bored")
+                        local slowForWT = wtSoon and (a.kind == "camping" or a.kind == "beach_party" or a.kind == "bored" or a.kind == "play" or a.kind == "ride" or a.kind == "walk" or a.kind == "ice_skating")
                         local blocked = targetBusy
                             or anyMoveLocked
                             or slowForWT
@@ -3133,11 +3191,13 @@ spawnManaged(function()
 
             if cycle % 30 == 0 then
                 if not busy then Opt.setFps() end
+                if not CONFIG.disable3D then pcall(RunService.Set3dRenderingEnabled, RunService, true) end
                 setId(2)
                 for k, exp in pairs(cooldown) do if exp < now then cooldown[k] = nil end end
                 for k, exp in pairs(foodInUse) do if exp < now then foodInUse[k] = nil end end
                 for k, exp in pairs(equipFailed) do if exp < now then equipFailed[k] = nil end end
                 if cycle % 300 == 0 and not busy then
+                    if houseFurnCachedAt > 0 then Opt.purgeHouseInteriors() end
                     pcall(collectgarbage, "collect")
                 else
                     pcall(collectgarbage, "step", 200)
@@ -3312,14 +3372,18 @@ G.__potsFarmStop = function()
     for _, c in ipairs(managedConns) do disconnectConn(c) end
     table.clear(managedConns)
     if G.__mmRealAck or G.__mmRealAbort then
-        pcall(function()
+        asGame(function()
             local mn = require(RS.SharedModules.ContentPacks.Winter2026.Game.MicroMoments.MicroMomentNet)
             if mn and mn.Ack and G.__mmRealAck then mn.Ack.fire_server = G.__mmRealAck end
             if mn and mn.Abort and G.__mmRealAbort then mn.Abort.fire_server = G.__mmRealAbort end
         end)
     end
+    if G.__wtRealCapture and debug and debug.setupvalue then
+        pcall(debug.setupvalue, G.__wtRealCapture.fn, G.__wtRealCapture.idx, G.__wtRealCapture.val)
+        G.__wtRealCapture = nil
+    end
     if G.__wtRealInit then
-        pcall(function()
+        asGame(function()
             local wtc = require(RS.SharedModules.ContentPacks.Winter2026.Game.WildlifeTour.WildlifeTourGameClient)
             if wtc then wtc.init = G.__wtRealInit end
             local wto = require(RS.SharedModules.ContentPacks.Winter2026.Game.WildlifeTour.WildlifeTourTestOverrides)
