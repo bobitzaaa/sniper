@@ -346,6 +346,13 @@ local Opt = (function()
         if typeof(setfflag) == "function" then
             pcall(setfflag, "DebugFRMQualityLevelOverride", "1")
             pcall(setfflag, "CSGLevelOfDetailSwitchingDistance", "0")
+            pcall(setfflag, "DFFlagTextureQualityOverrideEnabled", "True")
+            pcall(setfflag, "DFIntTextureQualityOverride", "0")
+            pcall(setfflag, "FFlagDisablePostFx", "True")
+            pcall(setfflag, "FIntRenderGrassDetailStrands", "0")
+            pcall(setfflag, "FIntFRMMinGrassDistance", "0")
+            pcall(setfflag, "FIntFRMMaxGrassDistance", "0")
+            pcall(setfflag, "DFFlagDebugPauseVoxelizer", "True")
         end
 
         -- Streaming clamp + Opportunistic eviction
@@ -518,12 +525,7 @@ local Opt = (function()
                     local c = sm:FindFirstChild(n)
                     if c then pcall(function() c:Destroy() end); purged += 1 end
                 end
-                local pk = sm:FindFirstChild("Park")
-                if pk then
-                    for _, c in ipairs(pk:GetChildren()) do
-                        if c.Name ~= "AilmentTarget" and c.Name ~= "BoredAilmentTarget" then pcall(function() c:Destroy() end); purged += 1 end
-                    end
-                end
+                -- Keep StaticMap.Park intact so BoredAilmentReaction doesn't yield inside NoYield waiting on missing park children
             end
 
             -- Delete ~24k dead past-event & unused minigame 3D models in RS.Resources
@@ -733,6 +735,8 @@ local function parkOnPlatform(name, p, sz)
     if not r then return false end
     local t0 = os.clock()
     while r.Anchored and os.clock() - t0 < 8 do task.wait(0.2) end
+    local hum = LP.Character and LP.Character:FindFirstChildOfClass("Humanoid")
+    if hum and hum.Sit then pcall(function() hum.Sit = false end) end
     r.Anchored = false
     r.AssemblyLinearVelocity = Vector3.zero
     r.CFrame = CFrame.new(p + Vector3.new(0, 4, 0))
@@ -2213,7 +2217,7 @@ local XmasMod = (function()
     local function runWildlifeTour(cycId, startsAt)
         local gbStart = readGB()
         local shots = 0
-        Opt.setStream(300)
+        Opt.setStream(180)
         Opt.setFps(15)
         local okW, errW = pcall(function()
             activeWT = nil
@@ -2301,6 +2305,7 @@ local XmasMod = (function()
                     end
                 elseif ph == "Arrived" then
                     pcall(WTOver.set_aim, nil)
+                    Opt.restoreStream()
                     restoreWildernessOccupants()
                 end
                 task.wait(0.2)
@@ -2533,7 +2538,7 @@ local XmasMod = (function()
             end
             local markers = root:WaitForChild("GingerbreadMarkers", 10)
             t0 = os.clock()
-            while markers and #markers:GetChildren() < 35 and os.clock() - t0 < 8 do task.wait(0.5) end
+            while markers and #markers:GetChildren() < 80 and os.clock() - t0 < 10 do task.wait(0.5) end
             local interior = root.Parent.Name
             local mgr = CD.get("winter_2026_ice_skating_manager") or {}
             if CONFIG.winter2026.autoIceRace then
@@ -2672,6 +2677,7 @@ local XmasMod = (function()
             end
             if gained == 0 and srvCapCount < 80 then
                 log("xmas", "rink: %d spots in %d hops, +0 GB (interior=%s srvCap=%d) -> retrying", sent, hops, tostring(interior), srvCapCount)
+                unstickIM()
                 return false, "0 GB gained"
             end
             log("xmas", "rink: %d spots in %d hops, +%d GB -> GB %d", sent, hops, gained, readGB())
@@ -2787,10 +2793,18 @@ local XmasMod = (function()
                     local done, why = rinkSweep()
                     if done then
                         X.sweepDoneAt = os.clock()
+                        X.rinkFails = 0
                         G.__potsLastRinkCycle = cyc
                     else
-                        log("xmas", "rink skipped: %s (retry 1m)", tostring(why))
-                        X.lastSweepAt, X.lastCycle = os.clock() - 60, nil
+                        X.rinkFails = (X.rinkFailCyc == cyc and (X.rinkFails or 0) or 0) + 1
+                        X.rinkFailCyc = cyc
+                        if X.rinkFails >= 3 then
+                            log("xmas", "rink skipped: %s (max 3 retries for cycle %s)", tostring(why), tostring(cyc))
+                            X.lastSweepAt = os.clock()
+                        else
+                            log("xmas", "rink skipped: %s (retry 1m, %d/3)", tostring(why), X.rinkFails)
+                            X.lastSweepAt, X.lastCycle = os.clock() - 60, nil
+                        end
                     end
                     setBusy(false)
                 end)
@@ -3139,7 +3153,7 @@ spawnManaged(function()
                         local isWorld = not REMOTE_NEEDS[a.kind]
                             or ((FURNITURE[a.kind] or a.kind == "bored") and not ITEM_NEED[a.kind]
                                 and not (houseFurnCachedAt > 0 and houseFurnCache[a.kind] ~= nil) and not (a.kind == "dirty" and t.who == "pet"))
-                        local slowForWT = wtSoon and (a.kind == "camping" or a.kind == "beach_party" or a.kind == "bored" or a.kind == "play" or a.kind == "ride" or a.kind == "walk" or a.kind == "ice_skating")
+                        local slowForWT = wtSoon and (LOCATION[a.kind] ~= nil or a.kind == "camping" or a.kind == "beach_party" or a.kind == "bored" or a.kind == "play" or a.kind == "ride" or a.kind == "walk" or a.kind == "ice_skating")
                         local blocked = targetBusy
                             or anyMoveLocked
                             or slowForWT
