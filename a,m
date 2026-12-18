@@ -1473,7 +1473,7 @@ local function runNeed(t, pick, isRemote, reservedU)
         limit = 15
         local it = ensureFood("sick")
         if it then
-            okH, err = (t.who == "baby") and babyEat("sick") or feedPetDirect(w, it)
+            if t.who == "baby" then okH, err = babyEat("sick") else okH, err = feedPetDirect(w, it) end
         else
             okH, err = false, "no healing_apple"
         end
@@ -1555,13 +1555,13 @@ local function runNeed(t, pick, isRemote, reservedU)
         end
 
     elseif kind == "walk" then
-        limit = 55
+        limit = 75
         okH = parkOnPlatform("__PotsVoidPlat", VOID_POS)
         if okH then
             Opt.setFps(CONFIG.activeFps)
             childCo = spawnManaged(function()
                 local t1, step = os.clock(), 0
-                while alive() and os.clock() - t1 < 55 and stillActive(key, kind) do
+                while alive() and os.clock() - t1 < 75 and stillActive(key, kind) do
                     local c = LP.Character
                     local h = c and c:FindFirstChildOfClass("Humanoid")
                     step += 1
@@ -1573,7 +1573,7 @@ local function runNeed(t, pick, isRemote, reservedU)
         end
 
     elseif kind == "ride" then
-        limit = 55
+        limit = 65
         local stroller = preferredItem(t, "ride")
             or findItem("strollers", function(it) return it.kind == "stroller-default" end)
             or findItem("strollers", function() return true end)
@@ -1601,7 +1601,7 @@ local function runNeed(t, pick, isRemote, reservedU)
             end
             childCo = spawnManaged(function()
                 local t1, step = os.clock(), 0
-                while alive() and os.clock() - t1 < 55 and stillActive(key, kind) do
+                while alive() and os.clock() - t1 < 65 and stillActive(key, kind) do
                     local c = LP.Character
                     local h = c and c:FindFirstChildOfClass("Humanoid")
                     step += 1
@@ -2307,6 +2307,7 @@ local XmasMod = (function()
                     end
                 elseif ph == "Arrived" then
                     pcall(WTOver.set_aim, nil)
+                    Opt.restoreStream()
                     restoreWildernessOccupants()
                 end
                 task.wait(0.2)
@@ -2787,6 +2788,11 @@ local XmasMod = (function()
             local mgr = CD.get("winter_2026_ice_skating_manager")
             local cyc = mgr and mgr.gingerbread_cycle_identifier
             if cyc and cyc ~= X.lastCycle and os.clock() - X.lastSweepAt > 120 then
+                if X.rinkWaitCyc ~= cyc then
+                    X.rinkWaitCyc = cyc
+                    X.rinkReadyAt = os.clock() + (((LP.UserId % 997) * 37) % 60)
+                end
+                if os.clock() < (X.rinkReadyAt or 0) or X.wildlifeTourSoon() then return false end
                 X.lastCycle, X.lastSweepAt, X.mmCycleCount = cyc, os.clock(), 0
                 setBusy(true, "xmas:rink")
                 log("xmas", "rink cycle %s: sweeping", tostring(cyc))
