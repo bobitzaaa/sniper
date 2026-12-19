@@ -15,8 +15,20 @@ local RUN_ID = G.AM_RUN
 G.__potsFarm = true
 
 local _setId = setthreadidentity or setidentity or (syn and syn.set_thread_identity)
+local _getId = getthreadidentity or getidentity or (syn and syn.get_thread_identity)
+local _curId = 2
 local function setId(n)
+    if type(n) == "number" then _curId = n end
     if _setId then pcall(_setId, n) end
+end
+local function withId(n, fn, ...)
+    local okG, gId = false, nil
+    if _getId then okG, gId = pcall(_getId) end
+    local prev = (okG and type(gId) == "number") and gId or _curId
+    setId(n)
+    local ok, a, b, c = pcall(fn, ...)
+    setId(prev)
+    return ok, a, b, c
 end
 setId(2)
 
@@ -42,8 +54,8 @@ local CONFIG = {
     aggressiveRAM = true,     -- Terrain:Clear, texture/sound/GUI strip, HouseExteriors & 89k VFX leak kill
     voidIdle      = true,     -- park on 300x300 void platform when idle so StreamingEnabled evicts map chunks
     disable3D     = false,    -- KEEP FALSE: Set3dRenderingEnabled(false) leaks +100-150 MB/min Internal RAM; Void Camera stays flat
-    idleFps       = 3,        -- hard-locked 3 FPS everywhere (near-0% GPU)
-    activeFps     = 3,        -- hard-locked 3 FPS (no bursts)
+    idleFps       = 3,        -- 3 FPS while idle (near-0% GPU)
+    activeFps     = 10,       -- brief 10 FPS during physics/movement needs (walk/ride/play) so movement never stalls
     streamRadius   = 32,       -- clamps StreamingTargetRadius (expands to 300 only when needed)
     cleanOthers    = true,     -- strip other players' avatars & pets (via PetEntityManager)
     showUI         = true,     -- ultra-light 4-line session overlay (Bucks, Potions, Gingerbread, Uptime)
@@ -67,8 +79,10 @@ local CONFIG = {
         gingerbread  = true,  -- zero-enter_smooth 160-spot Ice Rink sweep every 10-min cycle
         autoIceRace  = true,  -- one-time Ice Skating Race bonus
         autoAdvent   = true,  -- daily Advent Calendar reward
-        microMoments = true,  -- zero-3D-scene MicroMomentNet.Ack("ready") -> +500 GB each
-        wildlifeTour = true,  -- Holiday Pix sleigh photo safari (~6k GB/ride + discovery log bonuses, solo-safe)
+        microMoments    = true,  -- zero-3D-scene MicroMomentNet.Ack("ready") -> all 10 moments (+300..2,000 GB each)
+        wildlifeTour    = true,  -- Holiday Pix sleigh photo safari (~5-6k GB/ride + discovery log bonuses, solo-safe)
+        furnitureFrenzy = true,  -- Frosting Frenzy (up to +5k GB/round + 17.5k achievements, 0-teleport glide, solo-safe)
+        prophunt        = true,  -- Mistletoe Mimics (up to +6k GB/round + 50k achievements, 0-teleport glide, solo-safe)
         gifting = {
             enabled       = true,   -- give free wrapped gifts in server
             buyKioskGifts = false,  -- off: never spend -1500 Bucks/day
@@ -95,6 +109,8 @@ do
         if pm.ADOPTME_LEAN ~= nil then CONFIG.lean = pm.ADOPTME_LEAN == true end
         if pm.ADOPTME_RENDER ~= nil then CONFIG.disable3D = (pm.ADOPTME_RENDER == false) and CONFIG.disable3D end
         if pm.ADOPTME_WILDLIFE_TOUR ~= nil then CONFIG.winter2026.wildlifeTour = pm.ADOPTME_WILDLIFE_TOUR == true end
+        if pm.ADOPTME_FURNITURE_FRENZY ~= nil then CONFIG.winter2026.furnitureFrenzy = pm.ADOPTME_FURNITURE_FRENZY == true end
+        if pm.ADOPTME_PROPHUNT ~= nil then CONFIG.winter2026.prophunt = pm.ADOPTME_PROPHUNT == true end
     end
     if type(G.ADOPTME_CONFIG) == "table" then
         for k, v in pairs(G.ADOPTME_CONFIG) do
@@ -106,13 +122,15 @@ do
                         CONFIG.winter2026[wk] = wv
                     end
                 end
+            elseif k == "lightningDimension" and type(v) == "table" and type(CONFIG.lightningDimension) == "table" then
+                for lk, lv in pairs(v) do CONFIG.lightningDimension[lk] = lv end
             else
                 CONFIG[k] = v
             end
         end
     end
-    CONFIG.idleFps = 3
-    CONFIG.activeFps = 3
+    CONFIG.idleFps = math.max(1, tonumber(CONFIG.idleFps) or 3)
+    CONFIG.activeFps = math.max(CONFIG.idleFps, tonumber(CONFIG.activeFps) or 10)
 end
 
 -- ============================================================================
@@ -133,12 +151,19 @@ local function disconnectConn(c)
         pcall(function() if c.Disconnect then c:Disconnect() elseif c.disconnect then c:disconnect() end end)
     end
 end
+local log
 local function spawnManaged(fn)
     local co = task.spawn(function()
         local me = coroutine.running()
         managedThreads[me] = true
-        pcall(fn)
+        local ok, err = pcall(fn)
         managedThreads[me] = nil
+        if not ok and alive() and log then
+            local s = tostring(err)
+            if not s:find("cannot resume dead coroutine", 1, true) then
+                log("err", "thread err: %s", s)
+            end
+        end
     end)
     return co
 end
@@ -196,8 +221,14 @@ local M = {
 }
 G.AM = M
 
-local function log(tag, fmt, ...)
-    local msg = (select("#", ...) > 0) and fmt:format(...) or tostring(fmt)
+log = function(tag, fmt, ...)
+    local msg
+    if select("#", ...) > 0 then
+        local okF, formatted = pcall(string.format, tostring(fmt), ...)
+        msg = okF and formatted or tostring(fmt)
+    else
+        msg = tostring(fmt)
+    end
     M.lastLine = msg
     local line = ("%s [pots:%s] %s\n"):format(os.date("%H:%M:%S"), tag, msg)
     if CONFIG.logToConsole then print(line:sub(1, -2)) end
@@ -237,6 +268,23 @@ local Opt = (function()
     local O = { baseFps = CONFIG.idleFps, baseStream = CONFIG.streamRadius, curFps = nil, curStream = nil, voidPaused = false, conns = {}, disabled = {}, saved = {} }
     local skyRot = CFrame.Angles(math.rad(89.5), 0, 0)
     local function safeDestroy(inst) pcall(inst.Destroy, inst) end
+    local destroyQueue, destroyScheduled = {}, false
+    local function queueDestroy(inst)
+        if not inst then return end
+        destroyQueue[#destroyQueue + 1] = inst
+        if not destroyScheduled then
+            destroyScheduled = true
+            task.defer(function()
+                destroyScheduled = false
+                local n = #destroyQueue
+                for i = 1, n do
+                    local obj = destroyQueue[i]
+                    destroyQueue[i] = nil
+                    if obj and obj.Parent then pcall(obj.Destroy, obj) end
+                end
+            end)
+        end
+    end
     local LEAK_VFX = { CaptureEffectTemplate = true, BucksPickup = true, XPPickup = true, GingerbreadPickup = true }
     local KEEP_GUIS = { FocusPetApp = true, InteractionsApp = true, ToolApp = true, TransitionsApp = true, AdoptMeFarm = true, MinigameInGameApp = true }
     local PURGE_KEEP = {
@@ -245,17 +293,21 @@ local Opt = (function()
         MicroMoments = true, Event = true, Doors = true, MainDoor = true,
         WorkingParts = true, TouchToEnter = true, SpecialParts = true,
     }
+    local KEEP_DESC_NAMES = {
+        Doors = true, MainDoor = true, Winter2026IceSkating = true,
+        GingerbreadMarkers = true, MicroMoments = true,
+    }
 
-    local function hasKeepDesc(inst)
+    local function hasKeepDesc(inst, iceParts)
         if PURGE_KEEP[inst.Name] or CollSvc:HasTag(inst, "IceSkatingPart") or CollSvc:HasTag(inst, "wrapper:CurrencyPile") then return true end
-        for _, part in ipairs(CollSvc:GetTagged("IceSkatingPart")) do
+        local tagged = iceParts or CollSvc:GetTagged("IceSkatingPart")
+        for _, part in ipairs(tagged) do
             if part:IsDescendantOf(inst) then return true end
         end
-        return inst:FindFirstChild("Doors", true) ~= nil
-            or inst:FindFirstChild("MainDoor", true) ~= nil
-            or inst:FindFirstChild("Winter2026IceSkating", true) ~= nil
-            or inst:FindFirstChild("GingerbreadMarkers", true) ~= nil
-            or inst:FindFirstChild("MicroMoments", true) ~= nil
+        for _, d in ipairs(inst:GetDescendants()) do
+            if KEEP_DESC_NAMES[d.Name] then return true end
+        end
+        return false
     end
 
     local function skyCf()
@@ -268,19 +320,19 @@ local Opt = (function()
     function O.setFps(fps)
         local target = tonumber(fps) or O.baseFps or 3
         O.curFps = (target ~= O.baseFps) and target or nil
-        setId(8)
-        if typeof(setfpscap) == "function" then pcall(setfpscap, target) end
-        pcall(function() settings().Rendering.FramerateCap = target end)
-        setId(2)
+        withId(8, function()
+            if typeof(setfpscap) == "function" then pcall(setfpscap, target) end
+            pcall(function() settings().Rendering.FramerateCap = target end)
+        end)
     end
     function O.restoreFps() O.curFps = nil; O.setFps(O.baseFps) end
 
     function O.setStream(radius)
         if radius and typeof(sethiddenproperty) == "function" then
             O.curStream = (radius ~= O.baseStream) and radius or nil
-            setId(8)
-            pcall(sethiddenproperty, workspace, "StreamingTargetRadius", radius)
-            setId(2)
+            withId(8, function()
+                pcall(sethiddenproperty, workspace, "StreamingTargetRadius", radius)
+            end)
         end
     end
     function O.restoreStream() O.curStream = nil; O.setStream(O.baseStream) end
@@ -316,10 +368,11 @@ local Opt = (function()
         local is = workspace:FindFirstChild("InteriorsStreamed")
         local m26 = is and is:FindFirstChild("MainMap!Winter26")
         if not m26 then return 0 end
+        local iceParts = CollSvc:GetTagged("IceSkatingPart")
         local n = 0
         for _, child in ipairs(m26:GetChildren()) do
             for _, sub in ipairs(child:GetChildren()) do
-                if MAINMAP_PURGE[sub.Name] or not hasKeepDesc(sub) then
+                if MAINMAP_PURGE[sub.Name] or not hasKeepDesc(sub, iceParts) then
                     pcall(function() sub:Destroy() end)
                     n += 1
                 end
@@ -342,15 +395,25 @@ local Opt = (function()
             s.EagerBulkExecution = false
         end)
         if typeof(setfflag) == "function" then
-            pcall(setfflag, "DebugFRMQualityLevelOverride", "1")
-            pcall(setfflag, "CSGLevelOfDetailSwitchingDistance", "0")
-            pcall(setfflag, "DFFlagTextureQualityOverrideEnabled", "True")
-            pcall(setfflag, "DFIntTextureQualityOverride", "0")
-            pcall(setfflag, "FFlagDisablePostFx", "True")
-            pcall(setfflag, "FIntRenderGrassDetailStrands", "0")
-            pcall(setfflag, "FIntFRMMinGrassDistance", "0")
-            pcall(setfflag, "FIntFRMMaxGrassDistance", "0")
-            pcall(setfflag, "DFFlagDebugPauseVoxelizer", "True")
+            local function ff(bare, prefixed, val)
+                if not pcall(setfflag, bare, val) and prefixed then
+                    pcall(setfflag, prefixed, val)
+                end
+            end
+            ff("DebugFRMQualityLevelOverride", nil, "1")
+            ff("CSGLevelOfDetailSwitchingDistance", "DFIntCSGLevelOfDetailSwitchingDistance", "0")
+            ff("CSGLevelOfDetailSwitchingDistanceL12", "DFIntCSGLevelOfDetailSwitchingDistanceL12", "0")
+            ff("CSGLevelOfDetailSwitchingDistanceL23", "DFIntCSGLevelOfDetailSwitchingDistanceL23", "0")
+            ff("CSGLevelOfDetailSwitchingDistanceL34", "DFIntCSGLevelOfDetailSwitchingDistanceL34", "0")
+            ff("TextureQualityOverrideEnabled", "DFFlagTextureQualityOverrideEnabled", "True")
+            ff("TextureQualityOverride", "DFIntTextureQualityOverride", "0")
+            ff("DisablePostFx", "FFlagDisablePostFx", "True")
+            ff("RenderGrassDetailStrands", "FIntRenderGrassDetailStrands", "0")
+            ff("FRMMinGrassDistance", "FIntFRMMinGrassDistance", "0")
+            ff("FRMMaxGrassDistance", "FIntFRMMaxGrassDistance", "0")
+            ff("DebugPauseVoxelizer", "DFFlagDebugPauseVoxelizer", "True")
+            ff("DebugSkyGray", "DFFlagDebugSkyGray", "True")
+            ff("DisableDPIScale", "DFFlagDisableDPIScale", "True")
         end
 
         -- Streaming clamp + Opportunistic eviction
@@ -363,12 +426,18 @@ local Opt = (function()
         end
 
         -- Lighting & Terrain
-        pcall(function()
-            Lighting.GlobalShadows = false
-            Lighting.Brightness = 0
-            Lighting.EnvironmentDiffuseScale = 0
-            Lighting.EnvironmentSpecularScale = 0
-            Lighting.FogEnd = 1e6
+        local function clampLighting()
+            pcall(function()
+                Lighting.GlobalShadows = false
+                Lighting.Brightness = 0
+                Lighting.EnvironmentDiffuseScale = 0
+                Lighting.EnvironmentSpecularScale = 0
+                Lighting.FogEnd = 1e6
+            end)
+        end
+        clampLighting()
+        O.conns[#O.conns + 1] = Lighting:GetPropertyChangedSignal("GlobalShadows"):Connect(function()
+            if Lighting.GlobalShadows then pcall(function() Lighting.GlobalShadows = false end) end
         end)
         local function killLightFx(fx)
             if fx:IsA("Sky") or fx:IsA("Atmosphere") or fx:IsA("Clouds") or fx:IsA("PostEffect") then
@@ -393,7 +462,7 @@ local Opt = (function()
                 if s:IsA("Sound") then safeDestroy(s) end
             end
             O.conns[#O.conns + 1] = SoundService.DescendantAdded:Connect(function(s)
-                if s:IsA("Sound") then task.defer(safeDestroy, s) end
+                if s:IsA("Sound") then queueDestroy(s) end
             end)
         end
 
@@ -401,11 +470,13 @@ local Opt = (function()
         pcall(StarterGui.SetCoreGuiEnabled, StarterGui, Enum.CoreGuiType.All, false)
         pcall(StarterGui.SetCore, StarterGui, "TopbarEnabled", false)
         if aggr then
-            local cg = game:GetService("CoreGui")
-            for _, cname in ipairs({ "TopBarApp", "ExperienceChat", "InGameFullscreenTitleBarScreen", "ShortcutBar", "ScreenshotsCarousel", "CaptureManager", "CaptureOverlay", "HeadsetDisconnectedDialog", "TeleportEffectGui", "ToastNotification", "AppChat" }) do
-                local inst = cg:FindFirstChild(cname)
-                if inst then pcall(function() inst:Destroy() end) end
-            end
+            pcall(function()
+                local cg = game:GetService("CoreGui")
+                for _, cname in ipairs({ "TopBarApp", "ExperienceChat", "InGameFullscreenTitleBarScreen", "ShortcutBar", "ScreenshotsCarousel", "CaptureManager", "CaptureOverlay", "HeadsetDisconnectedDialog", "TeleportEffectGui", "ToastNotification", "AppChat" }) do
+                    local inst = cg:FindFirstChild(cname)
+                    if inst then pcall(function() inst:Destroy() end) end
+                end
+            end)
         end
         local uiHidden = 0
         local UNUSED_APPS = {
@@ -459,14 +530,14 @@ local Opt = (function()
             elseif cn == "PointLight" or cn == "SpotLight" or cn == "SurfaceLight" or cn == "BillboardGui" or cn == "SurfaceGui" then
                 pcall(function() d.Enabled = false end)
             elseif cn == "Decal" or cn == "Texture" or cn == "SurfaceAppearance" then
-                if aggr then task.defer(safeDestroy, d) end
+                if aggr then queueDestroy(d) end
             elseif cn == "Sound" then
                 pcall(function() d.Volume = 0; if d.IsPlaying then d:Stop() end; if aggr and d.SoundId ~= "" then d.SoundId = "" end end)
             elseif cn == "MeshPart" then
                 pcall(function() d.CastShadow = false; if aggr and d.TextureID ~= "" then d.TextureID = "" end end)
             elseif cn == "SpecialMesh" then
                 if aggr then pcall(function() if d.TextureId ~= "" then d.TextureId = "" end end) end
-            elseif cn == "Part" or cn == "BasePart" or cn == "UnionOperation" then
+            elseif d:IsA("BasePart") then
                 pcall(function() d.CastShadow = false end)
             end
         end
@@ -479,7 +550,7 @@ local Opt = (function()
             if LEAK_VFX[c.Name] then pcall(function() c:Destroy() end); purged += 1 end
         end
         O.conns[#O.conns + 1] = workspace.ChildAdded:Connect(function(c)
-            if LEAK_VFX[c.Name] then task.defer(safeDestroy, c) end
+            if LEAK_VFX[c.Name] then queueDestroy(c) end
         end)
 
         if aggr then
@@ -489,7 +560,7 @@ local Opt = (function()
                     if c.Name ~= LP.Name then safeDestroy(c); purged += 1 end
                 end
                 O.conns[#O.conns + 1] = he.ChildAdded:Connect(function(c)
-                    if c.Name ~= LP.Name then task.defer(safeDestroy, c) end
+                    if c.Name ~= LP.Name then queueDestroy(c) end
                 end)
             end
             local seats = workspace:FindFirstChild("ServerSidedMapSeats")
@@ -497,18 +568,21 @@ local Opt = (function()
             local is = workspace:FindFirstChild("InteriorsStreamed")
             if is then
                 local function purgeFolder(folder)
+                    local iceParts = CollSvc:GetTagged("IceSkatingPart")
                     if folder.Name == "MainMap!Winter26" or folder.Name == "Neighborhood!Winter26" then
                         for _, child in ipairs(folder:GetChildren()) do
                             for _, sub in ipairs(child:GetChildren()) do
-                                if (folder.Name == "MainMap!Winter26" and MAINMAP_PURGE[sub.Name]) or not hasKeepDesc(sub) then
+                                if (folder.Name == "MainMap!Winter26" and MAINMAP_PURGE[sub.Name]) or not hasKeepDesc(sub, iceParts) then
                                     pcall(function() sub:Destroy() end)
                                     purged += 1
                                 end
                             end
                         end
-                    elseif folder.Name ~= "Hospital" and folder.Name ~= "WildlifeTourInterior" and folder.Name ~= "WinterWildernessInterior" then
+                    elseif folder.Name ~= "Hospital" and folder.Name ~= "WildlifeTourInterior" and folder.Name ~= "WinterWildernessInterior"
+                        and folder.Name ~= "FurnitureFrenzyInterior" and folder.Name ~= "CandyShoppeInterior"
+                        and folder.Name ~= "ProphuntInterior" and folder.Name ~= "Christmas2026ToyShop" then
                         for _, child in ipairs(folder:GetChildren()) do
-                            if not hasKeepDesc(child) then pcall(function() child:Destroy() end); purged += 1 end
+                            if not hasKeepDesc(child, iceParts) then pcall(function() child:Destroy() end); purged += 1 end
                         end
                     end
                 end
@@ -530,7 +604,7 @@ local Opt = (function()
             -- CRITICAL: KEEP Particles, PetVisualEffects, Effects, NeonVFXAssets, MegaNeonVFXAssets, UI_Resources (needed by PetEntityManager!)
             local RS_DELETE = {
                 "CRYPT_PIECES", "Hauntlet", "OpeningShowFloats", "CursedMirror", "PetPenPlots",
-                "ThreeDFontFolders", "ProphuntPropCandidates", "Spotlight", "Summerfest2025",
+                "ThreeDFontFolders", "Spotlight", "Summerfest2025",
                 "Winter2026PetPenTree", "StrawberryBatDragonNest", "TradeHubBalloon",
                 "WherebearMinigame", "HatchAnimations", "Halloween2025",
                 "Journey", "Meteor", "OxBoxRig", "GiftDropperCopter", "Winter2023HareBoxRig",
@@ -654,12 +728,12 @@ if CONFIG.cleanOthers then
     local pc = workspace:FindFirstChild("PlayerCharacters")
     if pc then
         for _, c in ipairs(pc:GetChildren()) do cleanOtherChar(c) end
-        trackConn(pc.ChildAdded:Connect(cleanOtherChar))
+        trackConn(pc.ChildAdded:Connect(function(c) task.defer(cleanOtherChar, c) end))
     end
     trackConn(workspace.ChildAdded:Connect(function(ch)
         if alive() and ch.Name == "PlayerCharacters" then
             for _, c in ipairs(ch:GetChildren()) do cleanOtherChar(c) end
-            trackConn(ch.ChildAdded:Connect(cleanOtherChar))
+            trackConn(ch.ChildAdded:Connect(function(c) task.defer(cleanOtherChar, c) end))
         end
     end))
     spawnManaged(function()
@@ -694,6 +768,29 @@ local BEACH_STATIC = Vector3.new(-670.98, 34.04, -1413.08)
 local PARK_STATIC  = Vector3.new(35.11, 27.42, -1513.34)
 local RINK_POS     = Vector3.new(-250, 34, -1538)
 local serverLoc    = nil
+
+-- Snapshot StaticMap.TeleportLocations BEFORE Opt.apply() clamps StreamingTargetRadius=32 & parks at VOID_POS!
+local tpLocCache = G.__potsTpLocCache or {}
+G.__potsTpLocCache = tpLocCache
+local function cacheTeleportLocations()
+    local sm = workspace:FindFirstChild("StaticMap")
+    local tl = sm and sm:FindFirstChild("TeleportLocations")
+    if not tl then return end
+    for _, c in ipairs(tl:GetChildren()) do
+        if c:IsA("BasePart") then tpLocCache[c.Name] = c.Position end
+    end
+end
+cacheTeleportLocations()
+local function getTeleportPos(key, fallback)
+    local sm = workspace:FindFirstChild("StaticMap")
+    local tl = sm and sm:FindFirstChild("TeleportLocations")
+    local m = tl and tl:FindFirstChild(key)
+    if m and m:IsA("BasePart") then
+        tpLocCache[key] = m.Position
+        return m.Position
+    end
+    return tpLocCache[key] or fallback
+end
 
 local function hrp()
     local c = LP.Character
@@ -1001,19 +1098,18 @@ local function ensurePets()
     local wrappers = CD.get("pet_char_wrappers") or {}
     local want = math.max(1, tonumber(CONFIG.maxPets) or 1)
     local inv = (CD.get("inventory") or {}).pets or {}
-    -- Check if currently equipped pet is invalid (e.g. an egg) when a non-egg pet exists
-    local hasNonEgg = false
-    for _, p in pairs(inv) do if petScore(p) >= 0 then hasNonEgg = true; break end end
-    local hasBad = false
-    if hasNonEgg then
-        for _, w in pairs(wrappers) do
-            local p = type(w) == "table" and w.pet_unique and inv[w.pet_unique]
-            if p and petScore(p) < 0 then hasBad = true; break end
+    local liveCount, hasBad = 0, false
+    for _, w in pairs(wrappers) do
+        if type(w) == "table" and w.pet_unique and w.char and w.char.Parent then
+            liveCount += 1
+            local p = inv[w.pet_unique]
+            if p and petScore(p) < 0 then hasBad = true end
         end
     end
-    local liveCount = 0
-    for _, w in pairs(wrappers) do
-        if type(w) == "table" and w.pet_unique and w.char and w.char.Parent then liveCount += 1 end
+    if hasBad then
+        local hasNonEgg = false
+        for _, p in pairs(inv) do if petScore(p) >= 0 then hasNonEgg = true; break end end
+        if not hasNonEgg then hasBad = false end
     end
     if not hasBad and liveCount >= want and os.clock() - lastPetCheck < 60 then return wrappers end
     lastPetCheck = os.clock()
@@ -1439,7 +1535,7 @@ local function runNeed(t, pick, isRemote, reservedU)
             if okH then
                 childCo = spawnManaged(function()
                     local t1 = os.clock()
-                    while alive() and os.clock() - t1 < 30 and stillActive(key, kind) do
+                    while alive() and os.clock() - t1 < 180 and stillActive(key, kind) do
                         local r = hrp()
                         if r and not r.Anchored and (Vector2.new(r.Position.X, r.Position.Z) - Vector2.new(sky.X, sky.Z)).Magnitude > 10 then
                             parkOnPlatform("__PotsPartyPlat", sky)
@@ -1534,8 +1630,8 @@ local function runNeed(t, pick, isRemote, reservedU)
             end
             childCo = spawnManaged(function()
                 local okE, cType = asGame(function() return Fsys("AdoptMeEnums/PetEntities/PetObjectCreatorType").DroppableToy end)
-                for _ = 1, 10 do
-                    if not (alive() and stillActive(key, kind)) then break end
+                local t1 = os.clock()
+                while alive() and os.clock() - t1 < 180 and stillActive(key, kind) do
                     local lw = livePetWrapper(w.pet_unique) or w
                     local pr = lw and lw.char and lw.char:FindFirstChild("HumanoidRootPart")
                     local anchor = pr or hrp()
@@ -1559,16 +1655,21 @@ local function runNeed(t, pick, isRemote, reservedU)
         okH = parkOnPlatform("__PotsVoidPlat", VOID_POS)
         if okH then
             Opt.setFps(CONFIG.activeFps)
+            cleanupFn = function() Opt.restoreFps() end
             childCo = spawnManaged(function()
                 local t1, step = os.clock(), 0
-                while alive() and os.clock() - t1 < 75 and stillActive(key, kind) do
+                while alive() and os.clock() - t1 < 180 and stillActive(key, kind) do
                     local c = LP.Character
                     local h = c and c:FindFirstChildOfClass("Humanoid")
-                    step += 1
-                    if h then h:MoveTo(VOID_POS + Vector3.new(step % 2 == 0 and 24 or -24, 4, 0)) end
-                    task.wait(2.2)
+                    local r = hrp()
+                    if r and r.Anchored then r.Anchored = false end
+                    if h then
+                        if h.Sit then pcall(function() h.Sit = false end) end
+                        step += 1
+                        h:MoveTo(VOID_POS + Vector3.new(step % 2 == 0 and 42 or -42, 4, 0))
+                    end
+                    task.wait(2.4)
                 end
-                Opt.restoreFps()
             end)
         end
 
@@ -1601,12 +1702,12 @@ local function runNeed(t, pick, isRemote, reservedU)
             end
             childCo = spawnManaged(function()
                 local t1, step = os.clock(), 0
-                while alive() and os.clock() - t1 < 65 and stillActive(key, kind) do
+                while alive() and os.clock() - t1 < 180 and stillActive(key, kind) do
                     local c = LP.Character
                     local h = c and c:FindFirstChildOfClass("Humanoid")
                     step += 1
-                    if h then h:MoveTo(VOID_POS + Vector3.new(step % 2 == 0 and 26 or -26, 4, 0)) end
-                    task.wait(2.2)
+                    if h then h:MoveTo(VOID_POS + Vector3.new(step % 2 == 0 and 42 or -42, 4, 0)) end
+                    task.wait(2.4)
                 end
             end)
         end
@@ -1631,7 +1732,7 @@ local function runNeed(t, pick, isRemote, reservedU)
             end
             childCo = spawnManaged(function()
                 local t1 = os.clock()
-                while alive() and os.clock() - t1 < 65 and stillActive(key, kind) do
+                while alive() and os.clock() - t1 < 180 and stillActive(key, kind) do
                     local em = CD.get("equip_manager")
                     local tr = em and em.transport
                     local trKind = type(tr) == "table" and (tr.kind or (tr[1] and tr[1].kind)) or nil
@@ -1667,7 +1768,7 @@ local function runNeed(t, pick, isRemote, reservedU)
         if okH then
             childCo = spawnManaged(function()
                 local t1 = os.clock()
-                while alive() and os.clock() - t1 < 90 and stillActive(key, kind) do
+                while alive() and os.clock() - t1 < 180 and stillActive(key, kind) do
                     local r = hrp()
                     if r and not r.Anchored and (r.Position - sky).Magnitude > 18 then parkOnPlatform(platName, sky) end
                     task.wait(3)
@@ -1710,7 +1811,7 @@ local function runNeed(t, pick, isRemote, reservedU)
                 task.wait(0.15)
                 furnInUse[usedFurnU] = nil
             end
-            if t.who == "pet" and w.pet_unique then petZeroFails[w.pet_unique] = 0 end
+            if fastFailFurn and t.who == "pet" and w.pet_unique then petZeroFails[w.pet_unique] = 0 end
             if not isRemote then Opt.restoreFps() end
             M.progressAt = os.clock()
             if kind ~= "mystery" then
@@ -1758,13 +1859,15 @@ local function runNeed(t, pick, isRemote, reservedU)
     M.failed += 1
     if fastFailFurn and lastP <= 0.001 and t.who == "pet" and w.pet_unique then
         petZeroFails[w.pet_unique] = (petZeroFails[w.pet_unique] or 0) + 1
-        if petZeroFails[w.pet_unique] >= 3 then
+        if petZeroFails[w.pet_unique] >= 2 then
             petZeroFails[w.pet_unique] = 0
-            log("pet", "3x 0%% furn timeouts on %s -> respawning pet", tostring(w.pet_id))
+            log("pet", "2x 0%% furn timeouts on %s -> respawning pet", tostring(w.pet_id))
             pcall(function()
                 withTimeout(8, function() return R.get("ToolAPI/Unequip"):InvokeServer(w.pet_unique, {}) end)
                 task.wait(0.6)
                 withTimeout(10, function() return R.get("ToolAPI/Equip"):InvokeServer(w.pet_unique, { use_sound_delay = false }) end)
+                local tw = os.clock()
+                while alive() and not livePetWrapper(w.pet_unique) and os.clock() - tw < 3 do task.wait(0.25) end
             end)
         end
     end
@@ -1777,11 +1880,14 @@ end
 --  AUTO-LURES + ZERO-DOWNLOAD LIGHTNING DIMENSION 2026 BAIT FACTORY
 -- ============================================================================
 local LureMod = (function()
-    local LM = { lastTry = -1e9 }
+    local LM = { lastTry = -1e9, failStreak = 0 }
     local okLN, LuresNet = asGame(require, RS.new.modules.Lures.LuresNet)
     local okLDN, LDNet   = asGame(require, RS.SharedModules.ContentPacks.LightningDimension2026.Game.LightningDimensionNet)
     LM.okLD = okLDN
-    local PILE_POS = Vector3.new(-2892.203, 7006.481, -5825.691)
+    local PILE_OFF = Vector3.new(-2.14, -19.11, 59.25) -- verified offset from StaticMap.TeleportLocations.LightningDimension
+    local function getPilePos()
+        return getTeleportPos("LightningDimension", Vector3.new(109.94, 7025.59, -5884.94)) + PILE_OFF
+    end
     local BORE_U   = "f-2"
 
     function LM.stock()
@@ -1839,11 +1945,15 @@ local LureMod = (function()
 
         setServerLoc("LightningDimension", nil, nil)
         Opt.setFps(CONFIG.activeFps)
+        local capBefore = #toyUniques("lightning_dimension_2026_captured_lightning")
+        local stockBefore = LM.stock()
+        local gotBottles = false
         if #toyUniques("lightning_dimension_2026_forked_bottle") < 3 then
-            parkOnPlatform("__PotsVoidPlat", PILE_POS - Vector3.new(0, 2, 0))
-            task.wait(0.5)
+            parkOnPlatform("__PotsVoidPlat", getPilePos() - Vector3.new(0, 2, 0))
+            task.wait(0.6)
             local okT, resT = withTimeout(10, LDNet.TakeBottle.invoke_server_async, LDNet.TakeBottle)
             if okT and type(resT) == "table" and resT.ok then
+                gotBottles = true
                 log("lure", "lightning: grabbed %d forked bottles", tonumber(resT.count) or 0)
             end
             task.wait(0.35)
@@ -1874,6 +1984,16 @@ local LureMod = (function()
         disconnectConn(wConn)
         Opt.restoreFps()
         if CONFIG.voidIdle then parkOnPlatform("__PotsVoidPlat", VOID_POS) end
+        local madeProgress = gotBottles or (LM.stock() > stockBefore) or (#toyUniques("lightning_dimension_2026_captured_lightning") > capBefore)
+        if madeProgress then
+            LM.failStreak = 0
+        else
+            LM.failStreak = (LM.failStreak or 0) + 1
+            if LM.failStreak >= 3 then
+                LM.lastTry = os.clock() + 600 -- 10m backoff if Lightning Dimension is disabled/empty
+                log("lure", "lightning: 3x zero-progress runs, backing off 10m")
+            end
+        end
         return true
     end
 
@@ -1927,7 +2047,7 @@ end)()
 --  WINTER 2026 GINGERBREAD  (Zero-enter_smooth Rink + Zero-Scene MicroMoments + Gifts)
 -- ============================================================================
 local XmasMod = (function()
-    local X = { lastSweepAt = -1e9, sweepDoneAt = -1e9, lastMMAt = -1e9, mmCappedUntil = -1e9, mmCycleCount = 0, mmDoneCycle = G.__potsLastMMCycle, cachedMicroPos = G.__potsMicroPos, lastCycle = G.__potsLastRinkCycle, lastWTId = G.__potsLastWTId, lastGift = -1e9 }
+    local X = { lastSweepAt = -1e9, sweepDoneAt = -1e9, lastMMAt = -1e9, mmCappedUntil = -1e9, mmCycleCount = 0, mmDoneCycle = G.__potsLastMMCycle, cachedMicroPos = G.__potsMicroPos, lastCycle = G.__potsLastRinkCycle, lastWTId = G.__potsLastWTId, lastFFId = G.__potsLastFFId, lastPHId = G.__potsLastPHId, lastGift = -1e9 }
     local okIN, IceNet   = asGame(require, RS.SharedModules.ContentPacks.Winter2026.Game.IceSkating.IceSkatingNet)
     local okPN, PilesNet = asGame(require, RS.new.modules.CurrencyPiles.CurrencyPilesNet)
     local okGN, GiftNet  = asGame(require, RS.new.modules.ChristmasGifting.ChristmasGiftingNet)
@@ -1941,11 +2061,31 @@ local XmasMod = (function()
     local okWTW, WTWild   = asGame(require, RS.SharedModules.ContentPacks.Winter2026.Game.WildlifeTour.WildlifeTourWildPet)
     local okWTP, WTPost   = asGame(require, RS.SharedModules.ContentPacks.Winter2026.Game.WildlifeTour.WildlifeTourPostGame)
     local okWTA, WTAlbum  = asGame(require, RS.SharedModules.ContentPacks.Winter2026.Game.WildlifeTour.WildlifeTourAlbum)
+    local okFF, FFClient  = asGame(require, RS.SharedModules.ContentPacks.Winter2026.Game.FurnitureFrenzy.FurnitureFrenzyClient)
+    local okFFS, FFShared = asGame(require, RS.SharedModules.ContentPacks.Winter2026.Game.FurnitureFrenzy.FurnitureFrenzyShared)
+    local phDir = RS.SharedModules.ContentPacks:FindFirstChild("Prophunt2026")
+    phDir = phDir and phDir:FindFirstChild("Game")
+    local function reqChild(dir, name)
+        local m = dir and dir:FindFirstChild(name)
+        if not m then return false, nil end
+        return asGame(require, m)
+    end
+    local okPH, PHClient   = reqChild(phDir, "PropHuntClient")
+    local okPHS, PHState   = reqChild(phDir, "PropHuntStateClient")
+    local okPHE, PHEntries = reqChild(phDir, "PropHuntEntriesClient")
+    local okPHD, PHDecoys  = reqChild(phDir, "PropHuntDecoys")
+    local okPHR, PHRemDisg = reqChild(phDir, "PropHuntRemoteDisguises")
+    local okPHA, PHArena   = reqChild(phDir, "PropHuntArena")
     local okWTL, WTLiveOps = asGame(Fsys, "LiveOpsTime")
     local RINK_PILE = "winter_2026_ice_skating_pile"
 
+    -- Skip the ~20s Winter 2026 night meteor cutscene so it never locks controls/UI
+    if CD.get("winter_2026_meteor_cutscene_seen") ~= true then
+        pcall(function() asGame(function() R.get("WinterEventAPI/MeteorCutsceneSeen"):FireServer() end) end)
+    end
+
     -- If an older script stripped MinigameInGameApp before reload, provide a safe headless shim so Features.InGameHud never throws
-    if CONFIG.winter2026.wildlifeTour and UI and UI.apps and UI.apps.MinigameInGameApp then
+    if (CONFIG.winter2026.wildlifeTour or CONFIG.winter2026.furnitureFrenzy or CONFIG.winter2026.prophunt) and UI and UI.apps and UI.apps.MinigameInGameApp then
         local mig = UI.apps.MinigameInGameApp
         local inst = mig.instance
         if not (inst and inst:FindFirstChild("Body")) and type(mig.display) == "function" then
@@ -2013,48 +2153,86 @@ local XmasMod = (function()
         end
     end
 
-    local function restoreWildernessOccupants()
+    -- Hook FurnitureFrenzyClient.init to observe the active Frosting Frenzy instance
+    local activeFF = nil
+    if okFF and okFFS and type(FFClient) == "table" and type(FFClient.init) == "function" then
+        if not G.__ffRealInit then G.__ffRealInit = FFClient.init end
+        local realFFInit = G.__ffRealInit
+        FFClient.init = function(self, ...)
+            if alive() and CONFIG.winter2026.furnitureFrenzy then
+                activeFF = self
+            end
+            return realFFInit(self, ...)
+        end
+    end
+
+    -- Hook PropHuntClient.init to observe the active Mistletoe Mimics instance
+    local activePH = nil
+    if okPH and okPHS and type(PHClient) == "table" and type(PHClient.init) == "function" then
+        if not G.__phRealInit then G.__phRealInit = PHClient.init end
+        local realPHInit = G.__phRealInit
+        PHClient.init = function(self, ...)
+            if alive() and CONFIG.winter2026.prophunt then
+                activePH = self
+            end
+            return realPHInit(self, ...)
+        end
+    end
+
+    local function restoreInteriorOccupants(name)
         pcall(function()
             local occ = workspace:FindFirstChild("interior_occupants")
             local cur = IM.get_current_location()
-            if occ and not occ:FindFirstChild("WinterWildernessInterior") and (not cur or cur.destination_id ~= "WinterWildernessInterior") then
-                local stray = workspace:FindFirstChild("WinterWildernessInterior")
+            if occ and not occ:FindFirstChild(name) and (not cur or cur.destination_id ~= name) then
+                local stray = workspace:FindFirstChild(name)
                 if stray and stray:IsA("Folder") then stray.Parent = occ end
             end
         end)
     end
+    local function restoreWildernessOccupants() restoreInteriorOccupants("WinterWildernessInterior") end
+    local function restoreCandyShoppeOccupants() restoreInteriorOccupants("CandyShoppeInterior") end
+    local function restoreToyShopOccupants() restoreInteriorOccupants("Christmas2026ToyShop") end
 
     -- Unstick InteriorsM if a background respawn/housing enter_core_async deadlocked IM.entering = true
     local function unstickIM()
         pcall(function()
-            if not (IM and IM.entering and debug and debug.getupvalues and type(IM.enter) == "function") then return end
-            local sem, stuckTh
-            for _, v in ipairs(debug.getupvalues(IM.enter)) do
-                if type(v) == "table" and type(v.queue) == "table" and v.running ~= nil then sem = v
-                elseif typeof(v) == "thread" and coroutine.status(v) == "suspended" then stuckTh = v end
+            if IM and IM.entering and debug and debug.getupvalues and type(IM.enter) == "function" then
+                local sem, stuckTh
+                for _, v in ipairs(debug.getupvalues(IM.enter)) do
+                    if type(v) == "table" and type(v.queue) == "table" and v.running ~= nil then sem = v
+                    elseif typeof(v) == "thread" and coroutine.status(v) == "suspended" then stuckTh = v end
+                end
+                if sem and #sem.queue > 0 then table.clear(sem.queue) end
+                if stuckTh then
+                    log("xmas", "unsticking deadlocked InteriorsM.enter coroutine")
+                    pcall(task.cancel, stuckTh)
+                    task.wait(0.45)
+                end
             end
-            if sem and #sem.queue > 0 then table.clear(sem.queue) end
-            if stuckTh then
-                log("xmas", "unsticking deadlocked InteriorsM.enter coroutine")
-                pcall(task.cancel, stuckTh)
-                task.wait(0.45)
-            end
-            local okMP, MP = asGame(require, RS.new.modules.Minigame.MinigameParticipation)
-            if okMP and MP and MP.get(LP) and (not WTOver.probe or WTOver.probe() == nil) then
-                pcall(MP._set, LP, nil)
+            if not activeWT and not activeFF and not activePH then
+                local okMP, MP = asGame(require, RS.new.modules.Minigame.MinigameParticipation)
+                if okMP and MP and MP.get(LP) and (not WTOver.probe or WTOver.probe() == nil) then
+                    pcall(MP._set, LP, nil)
+                end
             end
         end)
     end
 
     local function getWTJoinPos()
-        local sm = workspace:FindFirstChild("StaticMap")
-        local tl = sm and sm:FindFirstChild("TeleportLocations")
-        local m = tl and tl:FindFirstChild("wildlife_tour")
-        if m and m:IsA("BasePart") then return m.Position end
-        return Vector3.new(-12000, 7002.05, 0)
+        return getTeleportPos("wildlife_tour", Vector3.new(-9000, 7002.05, 0))
     end
 
+    local function getFFJoinPos()
+        return getTeleportPos("furniture_frenzy", Vector3.new(8998.83, 9995.80, -12004.84))
+    end
+
+    local function getPHJoinPos()
+        return getTeleportPos("prophunt_2026", Vector3.new(-5956.00, 7003.63, 5990.86))
+    end
+
+    local wtLogBackoffUntil = 0
     local function claimWTLogRewards()
+        if os.clock() < wtLogBackoffUntil then return 0 end
         local wtLog = CD.get("wildlife_tour_2026_discovery_log_manager")
         if type(wtLog) ~= "table" or type(wtLog.best_score_by_kind) ~= "table" then return 0 end
         local bestG = type(wtLog.best_grade_by_kind) == "table" and wtLog.best_grade_by_kind or {}
@@ -2072,11 +2250,13 @@ local XmasMod = (function()
             local okC = withTimeout(12, function()
                 return R.get("Winter2026API/ClaimWildlifeTourLogRewards"):InvokeServer(toClaim)
             end)
+            if not okC then wtLogBackoffUntil = os.clock() + 120 end
             log("xmas", "claimed %d wildlife_tour discovery rewards -> %s", #toClaim, tostring(okC))
             return #toClaim
         end
         return 0
     end
+    X.claimWTLogRewards = claimWTLogRewards
 
     local function wtHasLOS(origin, target, model, rayParams)
         local delta = target - origin
@@ -2226,17 +2406,21 @@ local XmasMod = (function()
             unstickIM()
             restoreWildernessOccupants()
             local jcPos = getWTJoinPos()
-            -- Zero-download join: server MinigameScheduledLauncher only checks location=="WinterWildernessInterior" + MinigameZone.contains(JoinCircle)!
+            -- Zero-download join: server MinigameScheduledLauncher checks location + MinigameZone.contains (cylinder extends [0, +40] above JoinCircle!)
             setServerLoc("WinterWildernessInterior", nil, nil)
-            parkOnPlatform("__PotsVoidPlat", jcPos)
+            parkOnPlatform("__PotsVoidPlat", jcPos + Vector3.new(0, 1, 0))
             Opt.setFps(15)
 
-            local waitLimit = math.clamp((startsAt - WTLiveOps.now()) + 35, 25, 75)
-            local tWait = os.clock()
+            local waitLimit = math.clamp((startsAt - WTLiveOps.now()) + 45, 35, 90)
+            local tWait, lastLocAt = os.clock(), os.clock()
             while alive() and not activeWT and os.clock() - tWait < waitLimit do
+                if os.clock() - lastLocAt >= 5 then
+                    lastLocAt = os.clock()
+                    setServerLoc("WinterWildernessInterior", nil, nil)
+                end
                 local r = hrp()
-                if r and (r.Position - jcPos).Magnitude > 5 then
-                    parkOnPlatform("__PotsVoidPlat", jcPos)
+                if r and ((Vector2.new(r.Position.X, r.Position.Z) - Vector2.new(jcPos.X, jcPos.Z)).Magnitude > 5 or r.Position.Y < jcPos.Y + 1 or r.Position.Y > jcPos.Y + 30) then
+                    parkOnPlatform("__PotsVoidPlat", jcPos + Vector3.new(0, 1, 0))
                 end
                 task.wait(0.4)
             end
@@ -2367,16 +2551,689 @@ local XmasMod = (function()
         if not okW then log("xmas", "wildlife_tour err: %s", tostring(errW)) end
     end
 
+    local function getFFHeld()
+        if not okFFS then return nil end
+        local em = CD.get("equip_manager")
+        local t = em and em.toys and em.toys[1]
+        if type(t) == "table" and t.kind == FFShared.HOLDABLE_KIND and type(t.properties) == "table" then
+            return t.properties.furniture_name
+        end
+        return nil
+    end
+
+    -- Smooth XZ glide at real-dt 46 studs/sec (server MovementBucket allows 50 studs/sec, cap 100; >=3 teleports withholds all rewards!)
+    local function ffGlideTo(targetPos, stopXZ)
+        local r = hrp()
+        if not r then return false end
+        local limit = stopXZ or 22.5
+        local t0 = os.clock()
+        local lastT = t0
+        while alive() and activeFF and not activeFF.is_torn_down and os.clock() - t0 < 8 do
+            r = hrp()
+            if not r then return false end
+            local cur = r.Position
+            local dx, dz = targetPos.X - cur.X, targetPos.Z - cur.Z
+            local xz = math.sqrt(dx * dx + dz * dz)
+            if xz <= limit then
+                r.AssemblyLinearVelocity = Vector3.zero
+                return true
+            end
+            local nowT = os.clock()
+            local dt = math.clamp(nowT - lastT, 0.03, 0.22)
+            lastT = nowT
+            local step = math.min(xz - (limit - 0.5), 46 * dt)
+            if step < 0.2 then step = math.min(xz, 46 * dt) end
+            local nx = cur.X + (dx / xz) * step
+            local nz = cur.Z + (dz / xz) * step
+            local ny = cur.Y + math.clamp((targetPos.Y + 2) - cur.Y, -2.5, 2.5)
+            r.Anchored = false
+            r.AssemblyLinearVelocity = Vector3.zero
+            r.CFrame = CFrame.new(nx, ny, nz)
+            task.wait(0.04)
+        end
+        r = hrp()
+        if not r then return false end
+        local dx, dz = targetPos.X - r.Position.X, targetPos.Z - r.Position.Z
+        return math.sqrt(dx * dx + dz * dz) <= (limit + 2.5)
+    end
+
+    local function runFurnitureFrenzy(cycId, startsAt)
+        local gbStart = readGB()
+        local placedCnt, totalCnt = 0, 0
+        Opt.setStream(180)
+        Opt.setFps(15)
+        local okF, errF = pcall(function()
+            activeFF = nil
+            unstickIM()
+            restoreCandyShoppeOccupants()
+            local jcPos = getFFJoinPos()
+            setServerLoc("CandyShoppeInterior", nil, nil)
+            parkOnPlatform("__PotsVoidPlat", jcPos + Vector3.new(0, 1, 0))
+            Opt.setFps(15)
+
+            local waitLimit = math.clamp((startsAt - WTLiveOps.now()) + 45, 35, 90)
+            local tWait, lastLocAt = os.clock(), os.clock()
+            while alive() and not activeFF and os.clock() - tWait < waitLimit do
+                if os.clock() - lastLocAt >= 5 then
+                    lastLocAt = os.clock()
+                    setServerLoc("CandyShoppeInterior", nil, nil)
+                end
+                local r = hrp()
+                if r and ((Vector2.new(r.Position.X, r.Position.Z) - Vector2.new(jcPos.X, jcPos.Z)).Magnitude > 5 or r.Position.Y < jcPos.Y + 1 or r.Position.Y > jcPos.Y + 30) then
+                    parkOnPlatform("__PotsVoidPlat", jcPos + Vector3.new(0, 1, 0))
+                end
+                task.wait(0.4)
+            end
+            if not (alive() and activeFF) then
+                log("xmas", "furniture_frenzy: missed departure window (id=%s)", tostring(cycId))
+                return
+            end
+            log("xmas", "furniture_frenzy: entered arena (id=%s)", tostring(cycId))
+            Opt.setFps(20)
+
+            local tGame, preposDone = os.clock(), false
+            local retryAfter = {}
+            while alive() and activeFF and not activeFF.is_torn_down and os.clock() - tGame < 145 do
+                local ph = activeFF.phase and activeFF.phase:get()
+                local view = activeFF.view
+                if view and view.layout and view.layout.placement_ids then
+                    totalCnt = #view.layout.placement_ids
+                end
+                -- During Planning, server check_movement is disabled -> pre-position right at Depot center!
+                if (ph == "Intermission" or ph == "Planning") and not preposDone and view and view.depot_pieces then
+                    local sumP, cnt = Vector3.zero, 0
+                    for _, dp in pairs(view.depot_pieces) do
+                        if dp and dp.position then sumP += dp.position; cnt += 1 end
+                    end
+                    if cnt > 0 then
+                        local r = hrp()
+                        if r then
+                            r.Anchored = false
+                            r.AssemblyLinearVelocity = Vector3.zero
+                            r.CFrame = CFrame.new((sumP / cnt) + Vector3.new(0, 2.5, 0))
+                            preposDone = true
+                        end
+                    end
+                    task.wait(0.25)
+                elseif ph == "Placing" and view and view.furniture_by_placement_id then
+                    local nowC = os.clock()
+                    local held = getFFHeld()
+                    local r = hrp()
+                    local curPos = r and r.Position or Vector3.zero
+                    local chosen = nil
+
+                    -- 1. If already holding a piece, immediately place it at nearest unplaced matching slot!
+                    if held then
+                        local bestD = math.huge
+                        for pid, mdl in pairs(view.furniture_by_placement_id) do
+                            if not (activeFF.placed and activeFF.placed[pid]) and (retryAfter[pid] or 0) <= nowC then
+                                if mdl:GetAttribute(FFShared.FURNITURE_NAME_ATTRIBUTE) == held then
+                                    local ip = FFShared.get_interaction_part(mdl)
+                                    local tPos = ip and ip.Position or mdl:GetPivot().Position
+                                    local d = (tPos - curPos).Magnitude
+                                    if d < bestD then bestD, chosen = d, { pid = pid, fname = held, tPos = tPos } end
+                                end
+                            end
+                        end
+                    end
+
+                    -- 2. Otherwise pick unplaced item minimizing glide distance (cur -> depot -> target)
+                    if not chosen then
+                        local bestCost = math.huge
+                        for pid, mdl in pairs(view.furniture_by_placement_id) do
+                            if not (activeFF.placed and activeFF.placed[pid]) and (retryAfter[pid] or 0) <= nowC then
+                                local fname = mdl:GetAttribute(FFShared.FURNITURE_NAME_ATTRIBUTE)
+                                local dp = fname and view.depot_pieces and view.depot_pieces[fname]
+                                if fname and dp and dp.position then
+                                    local ip = FFShared.get_interaction_part(mdl)
+                                    local tPos = ip and ip.Position or mdl:GetPivot().Position
+                                    local cost = (dp.position - curPos).Magnitude + (tPos - dp.position).Magnitude
+                                    if cost < bestCost then
+                                        bestCost = cost
+                                        chosen = { pid = pid, fname = fname, dpPos = dp.position, tPos = tPos }
+                                    end
+                                end
+                            end
+                        end
+                    end
+
+                    if not chosen then
+                        -- Check if any unplaced items are only waiting on retryAfter cooldown
+                        local anyLeft = false
+                        for pid in pairs(view.furniture_by_placement_id) do
+                            if not (activeFF.placed and activeFF.placed[pid]) then anyLeft = true; break end
+                        end
+                        if not anyLeft then
+                            task.wait(0.4)
+                        else
+                            table.clear(retryAfter)
+                            task.wait(0.2)
+                        end
+                    else
+                        -- Pick up if not already holding chosen.fname
+                        if getFFHeld() ~= chosen.fname and chosen.dpPos then
+                            if ffGlideTo(chosen.dpPos, 19) then
+                                task.wait(0.06)
+                                asGame(function() activeFF.messages.pick_up_furniture:fire_server(chosen.fname) end)
+                                local tw = os.clock()
+                                while alive() and getFFHeld() ~= chosen.fname and os.clock() - tw < 0.7 do task.wait(0.04) end
+                            end
+                        end
+                        if getFFHeld() == chosen.fname then
+                            if ffGlideTo(chosen.tPos, 19) then
+                                task.wait(0.06)
+                                asGame(function() activeFF.messages.place_furniture:fire_server(chosen.pid) end)
+                                local tw = os.clock()
+                                while alive() and not (activeFF.placed and activeFF.placed[chosen.pid]) and os.clock() - tw < 0.7 do task.wait(0.04) end
+                                if activeFF.placed and activeFF.placed[chosen.pid] then
+                                    placedCnt += 1
+                                else
+                                    retryAfter[chosen.pid] = os.clock() + 3.2
+                                end
+                            else
+                                retryAfter[chosen.pid] = os.clock() + 3.2
+                            end
+                        else
+                            retryAfter[chosen.pid] = os.clock() + 3.2
+                        end
+                    end
+                elseif ph == "Waiting" then
+                    task.wait(0.3)
+                else
+                    task.wait(0.25)
+                end
+            end
+
+            -- Wait cleanly for MinigameRuntimeClient automatic exit & reward payout settlement
+            restoreCandyShoppeOccupants()
+            local tExit = os.clock()
+            while alive() and os.clock() - tExit < 12 do
+                local loc = IM.get_current_location()
+                if (not loc or loc.destination_id ~= "FurnitureFrenzyInterior") and not IM.entering then break end
+                task.wait(0.5)
+            end
+            if IM.entering then unstickIM() end
+            task.wait(1.2)
+            log("xmas", "furniture_frenzy: placed %d/%d, +%d GB -> GB %d", placedCnt, totalCnt, math.max(0, readGB() - gbStart), readGB())
+        end)
+        activeFF = nil
+        Opt.restoreStream()
+        Opt.restoreFps()
+        pcall(collectgarbage, "collect")
+        if alive() then
+            if CONFIG.babyFarm and CD.get("team") ~= "Babies" then
+                withTimeout(8, function()
+                    return R.get("TeamAPI/ChooseTeam"):InvokeServer("Babies", { dont_respawn = true })
+                end)
+            end
+            setServerLoc("MainMap", nil, "Winter26")
+            pcall(function()
+                local inter = workspace:FindFirstChild("Interiors")
+                local csi = inter and inter:FindFirstChild("CandyShoppeInterior")
+                if csi then csi:Destroy() end
+            end)
+            restoreCandyShoppeOccupants()
+            task.delay(8, function()
+                if not alive() or (busy and curWorld == "xmas:furniture_frenzy") or IM.entering then return end
+                local loc = IM.get_current_location()
+                if not loc or loc.destination_id ~= "CandyShoppeInterior" then
+                    pcall(function()
+                        local inter = workspace:FindFirstChild("Interiors")
+                        local csi = inter and inter:FindFirstChild("CandyShoppeInterior")
+                        if csi then csi:Destroy() end
+                    end)
+                    restoreCandyShoppeOccupants()
+                end
+            end)
+            if CONFIG.voidIdle then parkOnPlatform("__PotsVoidPlat", VOID_POS) end
+            pcall(ensurePets)
+        end
+        if not okF then log("xmas", "furniture_frenzy err: %s", tostring(errF)) end
+    end
+
+    -- Smooth 3D glide at 48 studs/sec inside Mistletoe Mimics arena (server MovementBucket allows 60 studs/sec, cap 100)
+    local function phGlideTo(targetPos, stopXZ, destId)
+        local r = hrp()
+        if not r then return false end
+        local limit = stopXZ or 8.5
+        local t0 = os.clock()
+        local lastT = t0
+        while alive() and activePH and not activePH.is_torn_down and os.clock() - t0 < 8 do
+            local st = okPHS and PHState.get and PHState.get()
+            if not st or st.phase ~= "Seeking" then return false end
+            r = hrp()
+            if not r then return false end
+            local cur = r.Position
+            local dx, dy, dz = targetPos.X - cur.X, (targetPos.Y + 2) - cur.Y, targetPos.Z - cur.Z
+            local xz = math.sqrt(dx * dx + dz * dz)
+            if xz <= limit and math.abs(dy) <= 7.5 then
+                r.AssemblyLinearVelocity = Vector3.zero
+                return true
+            end
+            local nowT = os.clock()
+            local dt = math.clamp(nowT - lastT, 0.03, 0.2)
+            lastT = nowT
+            local maxStep = 48 * dt
+            local stepXZ = math.min(math.max(xz - (limit - 0.5), 0), maxStep)
+            if xz > limit and stepXZ < 0.2 then stepXZ = math.min(xz, maxStep) end
+            local nx = (xz > 0.01) and (cur.X + (dx / xz) * stepXZ) or cur.X
+            local nz = (xz > 0.01) and (cur.Z + (dz / xz) * stepXZ) or cur.Z
+            local ny = cur.Y + math.clamp(dy, -math.min(3.5, maxStep), math.min(3.5, maxStep))
+            local nextPos = Vector3.new(nx, ny, nz)
+            if okPHA and PHArena and PHArena.is_in_bounds and destId then
+                local okB, inB = pcall(PHArena.is_in_bounds, destId, nextPos)
+                if okB and inB == false then
+                    -- Fall back to XZ-only step if Y pushed out of bounds
+                    nextPos = Vector3.new(nx, cur.Y, nz)
+                    local okB2, inB2 = pcall(PHArena.is_in_bounds, destId, nextPos)
+                    if okB2 and inB2 == false then return false end
+                end
+            end
+            r.Anchored = false
+            r.AssemblyLinearVelocity = Vector3.zero
+            r.CFrame = CFrame.new(nextPos)
+            task.wait(0.04)
+        end
+        r = hrp()
+        if not r then return false end
+        local dx, dz = targetPos.X - r.Position.X, targetPos.Z - r.Position.Z
+        return math.sqrt(dx * dx + dz * dz) <= (limit + 2.5)
+    end
+
+    local function runPropHunt(cycId, startsAt)
+        local gbStart = readGB()
+        local foundCnt, smashCnt, candyCnt = 0, 0, 0
+        local roleSeen = "?"
+        Opt.setStream(180)
+        Opt.setFps(15)
+        local okP, errP = pcall(function()
+            activePH = nil
+            unstickIM()
+            restoreToyShopOccupants()
+            local jcPos = getPHJoinPos()
+            setServerLoc("Christmas2026ToyShop", nil, nil)
+            parkOnPlatform("__PotsVoidPlat", jcPos + Vector3.new(0, 1, 0))
+            Opt.setFps(15)
+
+            local waitLimit = math.clamp((startsAt - WTLiveOps.now()) + 45, 35, 90)
+            local tWait, lastLocAt = os.clock(), os.clock()
+            while alive() and not activePH and os.clock() - tWait < waitLimit do
+                if os.clock() - lastLocAt >= 5 then
+                    lastLocAt = os.clock()
+                    setServerLoc("Christmas2026ToyShop", nil, nil)
+                end
+                local r = hrp()
+                if r and ((Vector2.new(r.Position.X, r.Position.Z) - Vector2.new(jcPos.X, jcPos.Z)).Magnitude > 5 or r.Position.Y < jcPos.Y + 1 or r.Position.Y > jcPos.Y + 30) then
+                    parkOnPlatform("__PotsVoidPlat", jcPos + Vector3.new(0, 1, 0))
+                end
+                task.wait(0.4)
+            end
+            if not (alive() and activePH) then
+                log("xmas", "prophunt: missed departure window (id=%s)", tostring(cycId))
+                return
+            end
+            log("xmas", "prophunt: entered arena (id=%s)", tostring(cycId))
+            Opt.setFps(20)
+
+            local tGame = os.clock()
+            local checkedEntries, candySent, decoyTried = {}, {}, {}
+            local lastScanAt, lastTauntAt = 0, 0
+
+            local function flatUnit(v)
+                local f = Vector3.new(v.X, 0, v.Z)
+                return f.Magnitude > 0.001 and f.Unit or Vector3.new(0, 0, 1)
+            end
+
+            local function collectNearbyCandies(st, curPos)
+                if not (st and type(st.candies) == "table" and activePH and activePH.messages and activePH.messages.collect_candy) then return end
+                local nowC = os.clock()
+                for cid, c in pairs(st.candies) do
+                    if type(c) == "table" and typeof(c.position) == "Vector3" and (candySent[cid] or 0) < nowC then
+                        local d = c.position - curPos
+                        if math.sqrt(d.X * d.X + d.Z * d.Z) <= 9.5 then
+                            candySent[cid] = nowC + 1.5
+                            asGame(function() activePH.messages.collect_candy:fire_server(cid) end)
+                            candyCnt += 1
+                        end
+                    end
+                end
+            end
+
+            local function doScan(curPos, aimPos)
+                if not (activePH and activePH.requests and activePH.requests.scan) then return false end
+                local waitRem = 1.28 - (os.clock() - lastScanAt)
+                if waitRem > 0 then task.wait(waitRem) end
+                local rNow = hrp()
+                if not (alive() and activePH and not activePH.is_torn_down and rNow) then return false end
+                curPos = rNow.Position
+                local dir = flatUnit(aimPos - curPos)
+                local srvNow = workspace:GetServerTimeNow()
+
+                local function plausible(pos, rad, strict)
+                    local dv = pos - curPos
+                    rad = rad or 1
+                    local maxY = strict and 10.5 or 12
+                    local maxXZ = strict and 10.0 or 11.5
+                    local minDot = strict and 0.32 or 0.25
+                    if math.abs(dv.Y) - rad > maxY then return false end
+                    local f = Vector3.new(dv.X, 0, dv.Z)
+                    local m = f.Magnitude
+                    if m - rad > maxXZ then return false end
+                    return m <= rad + 1 or (f.Unit:Dot(dir) >= minDot)
+                end
+
+                local tList, eList, dList = {}, {}, {}
+                local eSnap = {}
+                -- 1. Human props in scan cone
+                for _, pl in ipairs(Players:GetPlayers()) do
+                    if pl ~= LP and #tList < 64 then
+                        local part = PHState.get_participant and PHState.get_participant(pl)
+                        if type(part) == "table" and part.role == "Prop" and srvNow >= (part.hidden_until or 0) then
+                            local mdl = okPHR and PHRemDisg.get_model and PHRemDisg.get_model(pl)
+                            if mdl and mdl.Parent then
+                                local okB, bCf, bSz = pcall(mdl.GetBoundingBox, mdl)
+                                if okB and plausible(bCf.Position, bSz.Magnitude * 0.5) then
+                                    tList[#tList + 1] = tostring(pl.UserId)
+                                end
+                            end
+                        end
+                    end
+                end
+                -- 2. Entries (NPC mimics + parked props + shelf toys) in scan cone — unchecked first!
+                if okPHE and PHEntries.get_all then
+                    local uncheckedE, checkedE = {}, {}
+                    for eid, ent in pairs(PHEntries.get_all() or {}) do
+                        if type(ent) == "table" and typeof(ent.center) == "Vector3"
+                            and (not PHEntries.is_hidden or not PHEntries.is_hidden(ent))
+                            and plausible(ent.center, ent.radius, false) then
+                            local mv = ent.moved_at or 0
+                            local isStrict = plausible(ent.center, ent.radius, true)
+                            if checkedEntries[eid] == nil or mv > checkedEntries[eid] then
+                                uncheckedE[#uncheckedE + 1] = { id = eid, mv = mv, strict = isStrict }
+                            else
+                                checkedE[#checkedE + 1] = { id = eid, mv = mv, strict = isStrict }
+                            end
+                        end
+                    end
+                    for _, item in ipairs(uncheckedE) do
+                        if #eList >= 64 then break end
+                        eList[#eList + 1] = item.id
+                        if item.strict then eSnap[item.id] = item.mv end
+                    end
+                    for _, item in ipairs(checkedE) do
+                        if #eList >= 64 then break end
+                        eList[#eList + 1] = item.id
+                        if item.strict then eSnap[item.id] = item.mv end
+                    end
+                end
+                -- 3. Arena decoys in scan cone (75 GB each up to 2,500 GB)
+                if okPHD and PHDecoys.get_all then
+                    for _, dec in ipairs(PHDecoys.get_all() or {}) do
+                        if #dList >= 64 then break end
+                        if type(dec) == "table" and dec.id and typeof(dec.center) == "Vector3" and plausible(dec.center, dec.radius) then
+                            dList[#dList + 1] = dec.id
+                            decoyTried[dec.id] = os.clock() + 15
+                        end
+                    end
+                end
+                if #tList == 0 and #eList == 0 and #dList == 0 then return false end
+
+                lastScanAt = os.clock()
+                local done, scanRes = false, nil
+                asGame(function()
+                    local prom = activePH.requests.scan:request({
+                        direction = dir,
+                        targets = tList,
+                        decoys = dList,
+                        entries = eList,
+                    })
+                    if prom and type(prom.andThen) == "function" then
+                        prom:andThen(function(res)
+                            scanRes = res
+                            done = true
+                        end):catch(function()
+                            done = true
+                        end)
+                    else
+                        scanRes = prom
+                        done = true
+                    end
+                end)
+                local tw = os.clock()
+                while alive() and not done and os.clock() - tw < 2.0 do task.wait(0.05) end
+                local found = type(scanRes) == "table" and tonumber(scanRes.found) or 0
+                foundCnt += found
+                if type(scanRes) == "table" and type(scanRes.smashed) == "table" then
+                    for _, sid in ipairs(scanRes.smashed) do
+                        smashCnt += 1
+                        if okPHE and PHEntries.smash then pcall(PHEntries.smash, sid) end
+                    end
+                end
+                -- If fewer than SCAN_MAX_TARGETS (2) real mimics were found, every remaining entry in this cone is confirmed non-mimic!
+                if found < 2 then
+                    for eid, mv in pairs(eSnap) do
+                        checkedEntries[eid] = mv
+                    end
+                end
+                return true
+            end
+
+            while alive() and activePH and not activePH.is_torn_down and os.clock() - tGame < 210 do
+                local st = okPHS and PHState.get and PHState.get()
+                local me = okPHS and PHState.get_local and PHState.get_local()
+                local ph = st and st.phase
+                if me and me.role then roleSeen = tostring(me.role) end
+                if ph == "Seeking" and me then
+                    local r = hrp()
+                    local curPos = r and r.Position
+                    if curPos then collectNearbyCandies(st, curPos) end
+                    local loc = IM.get_current_location()
+                    local destId = (type(loc) == "table" and loc.destination_id) or "ProphuntInterior"
+
+                    if me.role == "Seeker" and curPos then
+                        local srvNow = workspace:GetServerTimeNow()
+                        if srvNow < (me.stunned_until or 0) then
+                            task.wait(0.2)
+                        else
+                            -- Target priority: 1) live human Prop -> 2) unchecked entry cluster -> 3) nearby candy -> 4) remaining decoy
+                            local tPos, tKind = nil, nil
+                            local bestD = math.huge
+                            for _, pl in ipairs(Players:GetPlayers()) do
+                                if pl ~= LP then
+                                    local part = PHState.get_participant and PHState.get_participant(pl)
+                                    if type(part) == "table" and part.role == "Prop" and srvNow >= (part.hidden_until or 0) then
+                                        local mdl = okPHR and PHRemDisg.get_model and PHRemDisg.get_model(pl)
+                                        if mdl and mdl.Parent then
+                                            local okB, bCf = pcall(mdl.GetBoundingBox, mdl)
+                                            if okB then
+                                                local d = (bCf.Position - curPos).Magnitude
+                                                if d < bestD then bestD, tPos, tKind = d, bCf.Position, "player" end
+                                            end
+                                        end
+                                    end
+                                end
+                            end
+                            if not tPos and okPHE and PHEntries.get_all then
+                                bestD = math.huge
+                                for eid, ent in pairs(PHEntries.get_all() or {}) do
+                                    if type(ent) == "table" and typeof(ent.center) == "Vector3"
+                                        and (not PHEntries.is_hidden or not PHEntries.is_hidden(ent)) then
+                                        local mv = ent.moved_at or 0
+                                        if checkedEntries[eid] == nil or mv > checkedEntries[eid] then
+                                            local d = (ent.center - curPos).Magnitude
+                                            if d < bestD then bestD, tPos, tKind = d, ent.center, "entry" end
+                                        end
+                                    end
+                                end
+                            end
+                            if not tPos and type(st.candies) == "table" then
+                                bestD = 50
+                                local nowC = os.clock()
+                                for cid, c in pairs(st.candies) do
+                                    if type(c) == "table" and typeof(c.position) == "Vector3" and (candySent[cid] or 0) < nowC then
+                                        local d = (c.position - curPos).Magnitude
+                                        if d < bestD then bestD, tPos, tKind = d, c.position, "candy" end
+                                    end
+                                end
+                            end
+                            if not tPos and okPHD and PHDecoys.get_all then
+                                bestD = math.huge
+                                local nowC = os.clock()
+                                for _, dec in ipairs(PHDecoys.get_all() or {}) do
+                                    if type(dec) == "table" and dec.id and typeof(dec.center) == "Vector3" and (decoyTried[dec.id] or 0) < nowC then
+                                        local d = (dec.center - curPos).Magnitude
+                                        if d < bestD then bestD, tPos, tKind = d, dec.center, "decoy" end
+                                    end
+                                end
+                            end
+
+                            if tPos then
+                                local stopR = (tKind == "candy") and 7.5 or 8.5
+                                phGlideTo(tPos, stopR, destId)
+                                local r2 = hrp()
+                                if r2 then
+                                    collectNearbyCandies(PHState.get and PHState.get() or st, r2.Position)
+                                    if tKind ~= "candy" then
+                                        doScan(r2.Position, tPos)
+                                    end
+                                end
+                            else
+                                -- All entries swept; clear checkedEntries if hiding props still remain
+                                table.clear(checkedEntries)
+                                task.wait(0.4)
+                            end
+                        end
+                    elseif me.role == "Prop" and curPos then
+                        -- Prop (Hider): stay safe (never press panic -> +2k GB No Panic achievement!), taunt every 31s for +150 GB candies
+                        local nowC = os.clock()
+                        if nowC - lastTauntAt >= 31 and activePH.messages and activePH.messages.taunt then
+                            lastTauntAt = nowC
+                            asGame(function() activePH.messages.taunt:fire_server(true) end)
+                        end
+                        task.wait(0.35)
+                    else
+                        task.wait(0.25)
+                    end
+                elseif ph == "GameOver" then
+                    task.wait(0.5)
+                else
+                    task.wait(0.25)
+                end
+            end
+
+            restoreToyShopOccupants()
+            local tExit = os.clock()
+            while alive() and os.clock() - tExit < 12 do
+                local loc = IM.get_current_location()
+                if (not loc or not tostring(loc.destination_id):find("ProphuntInterior", 1, true)) and not IM.entering then break end
+                task.wait(0.5)
+            end
+            if IM.entering then unstickIM() end
+            task.wait(1.2)
+            log("xmas", "prophunt (%s): found=%d smash=%d candy=%d, +%d GB -> GB %d",
+                roleSeen, foundCnt, smashCnt, candyCnt, math.max(0, readGB() - gbStart), readGB())
+        end)
+        activePH = nil
+        Opt.restoreStream()
+        Opt.restoreFps()
+        pcall(collectgarbage, "collect")
+        if alive() then
+            if CONFIG.babyFarm and CD.get("team") ~= "Babies" then
+                withTimeout(8, function()
+                    return R.get("TeamAPI/ChooseTeam"):InvokeServer("Babies", { dont_respawn = true })
+                end)
+            end
+            setServerLoc("MainMap", nil, "Winter26")
+            pcall(function()
+                local inter = workspace:FindFirstChild("Interiors")
+                local tsi = inter and inter:FindFirstChild("Christmas2026ToyShop")
+                if tsi then tsi:Destroy() end
+            end)
+            restoreToyShopOccupants()
+            task.delay(8, function()
+                if not alive() or (busy and curWorld == "xmas:prophunt") or IM.entering then return end
+                local loc = IM.get_current_location()
+                if not loc or loc.destination_id ~= "Christmas2026ToyShop" then
+                    pcall(function()
+                        local inter = workspace:FindFirstChild("Interiors")
+                        local tsi = inter and inter:FindFirstChild("Christmas2026ToyShop")
+                        if tsi then tsi:Destroy() end
+                    end)
+                    restoreToyShopOccupants()
+                end
+            end)
+            if CONFIG.voidIdle then parkOnPlatform("__PotsVoidPlat", VOID_POS) end
+            pcall(ensurePets)
+        end
+        if not okP then log("xmas", "prophunt err: %s", tostring(errP)) end
+    end
+
+    local FOOT_RACE_W = { sleepy = 2000, clumsy = 1000, cocky = 600, nervous = 600 }
     local MM_WIN = {
         arctic_lemming = function(send) send("bowled", { pins = 10 }) end,
         flying_squirrel = function(send) send("throw", { power = 1 }) end,
-        snowshoe_hare = function(send, pos) send("caught", { position = pos }) end,
+        snowshoe_hare = function(send, pos)
+            local r = hrp()
+            send("caught", { position = (r and r.Position) or pos })
+        end,
         clockwork_mouse = function(send) for _ = 1, 7 do send("wind_up", {}); task.wait(0.08) end end,
         teddy_bear_friend = function(send, pos)
             send("place", { positions = { pos, pos, pos, pos } }); task.wait(0.4)
             for i = 1, 4 do send("pick_up", { index = i }); task.wait(0.25); send("deliver", { index = i }); task.wait(0.25) end
         end,
         baby_strawberry_shortcake_bat_dragon = function(send) for _ = 1, 8 do send("rock", {}); task.wait(0.85) end end,
+        gingerbread_man = function(send, pos)
+            for i = 1, 5 do
+                local r = hrp()
+                send("caught", { index = i, position = (r and r.Position) or pos })
+                task.wait(0.15)
+            end
+        end,
+        lebkuchen_chinchilla = function(send)
+            send("open", { elapsed = 10 })
+        end,
+        foot_race = function(send, _pos, d)
+            -- Vote for highest-paying lane: sleepy (2000) > clumsy (1000) > hidden (950 EV) > cocky/nervous (600)
+            local bestLane, bestVal = 1, -1
+            local racers = type(d) == "table" and type(d.setup) == "table" and d.setup.racers
+            if type(racers) == "table" then
+                for i, rc in ipairs(racers) do
+                    local val = (type(rc) == "table" and not rc.hidden and FOOT_RACE_W[rc.personality]) or 950
+                    if val > bestVal then bestVal, bestLane = val, i end
+                end
+            end
+            send("vote", { lane = bestLane })
+            task.wait(0.45)
+            send("finished", {})
+        end,
+        reindeer_dragon = function(send, _pos, d, cf)
+            -- Event-driven handshake so slow phones never race mount -> equipped -> ride -> riding -> spawn_path
+            local gotEquipped, gotRiding = false, false
+            local mConn = MMNet.Message:on_client_event(function(msg)
+                if type(msg) == "table" and msg.session_id == d.session_id then
+                    if msg.type == "equipped" then gotEquipped = true
+                    elseif msg.type == "riding" then gotRiding = true end
+                end
+            end)
+            pcall(function()
+                send("mount", { cframe = cf })
+                local t0 = os.clock()
+                while alive() and not gotEquipped and os.clock() - t0 < 4.0 do task.wait(0.08) end
+                send("ride")
+                t0 = os.clock()
+                while alive() and not gotRiding and os.clock() - t0 < 4.0 do task.wait(0.08) end
+                local count = 50
+                send("spawn_path", { count = count })
+                task.wait(0.25)
+                for i = 1, count do
+                    if not alive() then break end
+                    send("pickup", { group = "path", index = i })
+                    if i % 10 == 0 then task.wait(0.65) else task.wait(0.06) end
+                end
+                task.wait(0.5)
+            end)
+            disconnectConn(mConn)
+        end,
     }
 
     local function pickAreaCf(d, myPos, fallbackCf)
@@ -2420,8 +3277,9 @@ local XmasMod = (function()
         local r = hrp()
         if not r then asGame(ackFn, MMNet.Ack, { session_id = d.session_id, status = "busy" }); return end
         local cf = pickAreaCf(d, r.Position, r.CFrame)
-        -- If Lane B is busy moving us (e.g. rinkSweep or world need), reply "busy" so server retries in 10s with zero penalty!
-        if busy then
+        -- If Lane B is busy or house furniture/baby movement is active, reply "busy" so server retries in 10s with zero penalty!
+        local babyLocked = activeTargets["baby"] and (activeTargets["baby"].usesFurn or activeTargets["baby"].locksMove)
+        if busy or next(furnInUse) ~= nil or babyLocked then
             asGame(ackFn, MMNet.Ack, { session_id = d.session_id, status = "busy" })
             return
         end
@@ -2444,7 +3302,7 @@ local XmasMod = (function()
             task.wait(0.45)
             asGame(MMNet.Begin.fire_server, MMNet.Begin, { session_id = d.session_id })
             task.wait(0.55)
-            win(function(t, pl) asGame(MMNet.Message.fire_server, MMNet.Message, { session_id = d.session_id, type = t, payload = pl }) end, cf.Position)
+            win(function(t, pl) asGame(MMNet.Message.fire_server, MMNet.Message, { session_id = d.session_id, type = t, payload = pl }) end, cf.Position, d, cf)
             task.wait(1.0)
             local ok, res = withTimeout(15, MMNet.Submit.invoke_server_async, MMNet.Submit, { session_id = d.session_id, result = {} })
             task.wait(1.0)
@@ -2538,9 +3396,13 @@ local XmasMod = (function()
                 r.CFrame = CFrame.new(nav.Position + Vector3.new(0, 4, 0))
                 pcall(function() LP:RequestStreamAroundAsync(nav.Position, 10) end)
             end
+            -- Multi-point rink streaming so low-RAM iPhones stream all ~160 markers (not just ~60 near nav!)
+            for _, off in ipairs({ Vector3.new(-70, 0, -110), Vector3.new(70, 0, -110), Vector3.new(0, 0, -180) }) do
+                pcall(function() LP:RequestStreamAroundAsync(RINK_POS + off, 6) end)
+            end
             local markers = root:WaitForChild("GingerbreadMarkers", 10)
             t0 = os.clock()
-            while markers and #markers:GetChildren() < 80 and os.clock() - t0 < 10 do task.wait(0.5) end
+            while markers and #markers:GetChildren() < 150 and os.clock() - t0 < 12 do task.wait(0.5) end
             local interior = root.Parent.Name
             local mgr = CD.get("winter_2026_ice_skating_manager") or {}
             if CONFIG.winter2026.autoIceRace then
@@ -2587,7 +3449,7 @@ local XmasMod = (function()
                     if m:IsA("BasePart") and not srvCap[m.Name] then todo[#todo + 1] = m end
                 end
                 if #todo == 0 or not alive() then break end
-                local rad = (pass == 1) and 25 or ((pass == 2) and 14 or 6)
+                local rad = (pass == 1) and 16 or ((pass == 2) and 8 or 4)
                 local used, clusters = {}, {}
                 for i = 1, #todo do
                     if not used[i] then
@@ -2614,7 +3476,23 @@ local XmasMod = (function()
                         clusters[#clusters + 1] = { pos = sumPos / #grp, items = grp }
                     end
                 end
-                for _, cl in ipairs(clusters) do
+                -- Greedy nearest-neighbor cluster order to minimize jump distance and replication misses
+                local ordered, picked = {}, {}
+                local curP = (hrp() and hrp().Position) or RINK_POS
+                for _ = 1, #clusters do
+                    local bestI, bestD = nil, math.huge
+                    for ci = 1, #clusters do
+                        if not picked[ci] then
+                            local d = (clusters[ci].pos - curP).Magnitude
+                            if d < bestD then bestD, bestI = d, ci end
+                        end
+                    end
+                    if not bestI then break end
+                    picked[bestI] = true
+                    ordered[#ordered + 1] = clusters[bestI]
+                    curP = clusters[bestI].pos
+                end
+                for _, cl in ipairs(ordered) do
                     if not alive() then break end
                     r = hrp()
                     if r then
@@ -2753,7 +3631,24 @@ local XmasMod = (function()
         return true
     end
 
+    function X.prophuntSoon()
+        if not (CONFIG.winter2026.prophunt and okPH and okPHS and okWTL) then return false end
+        local phCyc = CD.get("prophunt_2026_cycle_timestamp")
+        if type(phCyc) ~= "table" or not phCyc.identifier or not phCyc.timestamp or phCyc.identifier == X.lastPHId then return false end
+        local delta = phCyc.timestamp - WTLiveOps.now()
+        return delta <= 90 and delta >= -5
+    end
+
+    function X.furnitureFrenzySoon()
+        if not (CONFIG.winter2026.furnitureFrenzy and okFF and okFFS and okWTL) then return false end
+        local ffCyc = CD.get("furniture_frenzy_cycle_timestamp")
+        if type(ffCyc) ~= "table" or not ffCyc.identifier or not ffCyc.timestamp or ffCyc.identifier == X.lastFFId then return false end
+        local delta = ffCyc.timestamp - WTLiveOps.now()
+        return delta <= 90 and delta >= -5
+    end
+
     function X.wildlifeTourSoon()
+        if X.furnitureFrenzySoon() or X.prophuntSoon() then return true end
         if not (CONFIG.winter2026.wildlifeTour and okWTG and okWTO and okWTL) then return false end
         local wtCyc = CD.get("wildlife_tour_cycle_timestamp")
         if type(wtCyc) ~= "table" or not wtCyc.identifier or not wtCyc.timestamp or wtCyc.identifier == X.lastWTId then return false end
@@ -2766,6 +3661,40 @@ local XmasMod = (function()
         if cfg.gifting.enabled and okGN and okGC and okGR and os.clock() - X.lastGift > 120 then
             X.lastGift = os.clock()
             spawnManaged(function() pcall(giftTick) end)
+        end
+        if cfg.prophunt and okPH and okPHS and okWTL and next(furnInUse) == nil then
+            local phCyc = CD.get("prophunt_2026_cycle_timestamp")
+            if type(phCyc) == "table" and phCyc.identifier and phCyc.timestamp and phCyc.identifier ~= X.lastPHId then
+                local delta = phCyc.timestamp - WTLiveOps.now()
+                if delta <= 32 and delta >= -4 then
+                    X.lastPHId = phCyc.identifier
+                    G.__potsLastPHId = phCyc.identifier
+                    setBusy(true, "xmas:prophunt")
+                    log("xmas", "prophunt cycle %s (in %.0fs): joining", tostring(phCyc.identifier), math.max(0, delta))
+                    spawnManaged(function()
+                        pcall(runPropHunt, phCyc.identifier, phCyc.timestamp)
+                        setBusy(false)
+                    end)
+                    return true
+                end
+            end
+        end
+        if cfg.furnitureFrenzy and okFF and okFFS and okWTL and next(furnInUse) == nil then
+            local ffCyc = CD.get("furniture_frenzy_cycle_timestamp")
+            if type(ffCyc) == "table" and ffCyc.identifier and ffCyc.timestamp and ffCyc.identifier ~= X.lastFFId then
+                local delta = ffCyc.timestamp - WTLiveOps.now()
+                if delta <= 32 and delta >= -4 then
+                    X.lastFFId = ffCyc.identifier
+                    G.__potsLastFFId = ffCyc.identifier
+                    setBusy(true, "xmas:furniture_frenzy")
+                    log("xmas", "furniture_frenzy cycle %s (in %.0fs): joining", tostring(ffCyc.identifier), math.max(0, delta))
+                    spawnManaged(function()
+                        pcall(runFurnitureFrenzy, ffCyc.identifier, ffCyc.timestamp)
+                        setBusy(false)
+                    end)
+                    return true
+                end
+            end
         end
         if cfg.wildlifeTour and okWTG and okWTO and okWTL and next(furnInUse) == nil then
             local wtCyc = CD.get("wildlife_tour_cycle_timestamp")
@@ -2829,36 +3758,40 @@ end)()
 -- ============================================================================
 spawnManaged(function()
     local mods = RS.new.modules
-    local lastPay, lastStar, lastAdvent, lastDaily = nil, -1e9, nil, -1e9
+    local okSR, SRNet = asGame(require, mods.StarRewards.StarRewardsNet)
+    local okDN, DN = asGame(require, mods.Dailies.DailiesNetService)
+    local lastPay, lastStar, lastAdvent, lastDaily = G.__potsLastPay, -1e9, nil, -1e9
     local claimedDrop = {}
     while alive() do
         pcall(function()
+            local nowC = os.clock()
             -- 1. Age-Up Potion & Pet Progression Boxes
             local boxes = CD.get("pet_progression_rewards_manager")
             for petU, list in pairs(type(boxes) == "table" and boxes.boxes or {}) do
                 for boxU, drops in pairs(list) do
                     for dropU, rew in pairs(drops) do
-                        if (claimedDrop[dropU] or 0) < os.clock() then
-                            claimedDrop[dropU] = os.clock() + 15
+                        if (claimedDrop[dropU] or 0) < nowC then
+                            claimedDrop[dropU] = nowC + 15
                             asGame(function() R.get("PetAPI/ClaimProgressionReward"):FireServer(petU, boxU, dropU) end)
                             log("reward", "claimed box drop %s", tostring(type(rew) == "table" and rew.kind or "?"))
                         end
                     end
                 end
             end
+            for k, exp in pairs(claimedDrop) do if exp < nowC then claimedDrop[k] = nil end end
             if CONFIG.autoDailies then
                 -- 2. Playtime Payouts
                 local pay = CD.get("playtime_payouts_manager")
                 if type(pay) == "table" and pay.last_time and pay.last_time ~= lastPay then
                     lastPay = pay.last_time
+                    G.__potsLastPay = lastPay
                     asGame(function() R.get("PayAPI/Collect"):FireServer() end)
                     log("daily", "collected playtime payout")
                 end
                 -- 3. Daily Star Rewards
                 local stars = CD.get("star_rewards_manager")
-                if type(stars) == "table" and not stars.claimed and os.clock() - lastStar > 300 then
-                    lastStar = os.clock()
-                    local okSR, SRNet = asGame(require, mods.StarRewards.StarRewardsNet)
+                if type(stars) == "table" and not stars.claimed and nowC - lastStar > 300 then
+                    lastStar = nowC
                     if okSR and SRNet and SRNet.Claim then
                         asGame(SRNet.Claim.fire_server, SRNet.Claim)
                         log("daily", "claimed daily star reward")
@@ -2877,9 +3810,8 @@ spawnManaged(function()
                     end
                 end
                 -- 5. Dailies & Tab Rewards
-                if os.clock() - lastDaily > 25 then
-                    lastDaily = os.clock()
-                    local okDN, DN = asGame(require, mods.Dailies.DailiesNetService)
+                if nowC - lastDaily > 25 then
+                    lastDaily = nowC
                     local dm = CD.get("dailies_manager")
                     for tabKey, tab in pairs(okDN and type(dm) == "table" and dm.serialized_tabs or {}) do
                         if type(tab) == "table" and not tab.reward_claimed then
@@ -2900,25 +3832,21 @@ spawnManaged(function()
                         end
                     end
                     -- 6. Wildlife Tour Discovery Log Rewards (100-1,000 GB per species, x2 for S-rank!)
-                    if CONFIG.winter2026.wildlifeTour then
-                        local wtLog = CD.get("wildlife_tour_2026_discovery_log_manager")
-                        if type(wtLog) == "table" and type(wtLog.best_score_by_kind) == "table" then
-                            local bestG = type(wtLog.best_grade_by_kind) == "table" and wtLog.best_grade_by_kind or {}
-                            local claimed = type(wtLog.claimed_rewards_by_kind) == "table" and wtLog.claimed_rewards_by_kind or {}
-                            local toClaim = {}
-                            for kind, sc in pairs(wtLog.best_score_by_kind) do
-                                if tonumber(sc) and tonumber(sc) > 0 then
-                                    local earned = (bestG[kind] == "S") and 2 or 1
-                                    if earned > (tonumber(claimed[kind]) or 0) then
-                                        toClaim[#toClaim + 1] = kind
-                                    end
-                                end
-                            end
-                            if #toClaim > 0 then
-                                local okC = withTimeout(12, function()
-                                    return R.get("Winter2026API/ClaimWildlifeTourLogRewards"):InvokeServer(toClaim)
-                                end)
-                                log("xmas", "claimed %d wildlife_tour discovery rewards -> %s", #toClaim, tostring(okC))
+                    if CONFIG.winter2026.wildlifeTour and XmasMod.claimWTLogRewards then
+                        XmasMod.claimWTLogRewards()
+                    end
+                    -- 7. Achievement Track Rewards (Winter 2026 GB & regular achievements)
+                    local ach = CD.get("achievements_manager")
+                    if type(ach) == "table" and type(ach.completed) == "table" then
+                        local claimedA = type(ach.claimed_rewards) == "table" and ach.claimed_rewards or {}
+                        local triedA = G.__potsAchTried or {}
+                        G.__potsAchTried = triedA
+                        for k, exp in pairs(triedA) do if exp < nowC then triedA[k] = nil end end
+                        for kind in pairs(ach.completed) do
+                            if not claimedA[kind] and (triedA[kind] or 0) < nowC then
+                                triedA[kind] = nowC + 300
+                                asGame(function() R.get("AchievementsAPI/ClaimReward"):FireServer(kind) end)
+                                task.wait(0.12)
                             end
                         end
                     end
@@ -2956,6 +3884,7 @@ spawnManaged(function()
     while alive() and not LP.Character and os.clock() - t0 < 25 do task.wait(0.5) end
     task.wait(3)
     if not alive() then return end
+    cacheTeleportLocations()
     local optRep = Opt.apply()
     log("opt", optRep)
 end)
@@ -3047,8 +3976,8 @@ spawnManaged(function()
                 log("loop", "watchdog: %s > 300s, resetting busy", tostring(curWorld))
                 setBusy(false)
             end
-            -- Pause pet/baby target polling & equip/team retries during Holiday Pix (ForcedState manages team & pets)
-            if busy and curWorld == "xmas:wildlife_tour" then return end
+            -- Pause pet/baby target polling & equip/team retries during Holiday Pix / Frosting Frenzy / Mistletoe Mimics (ForcedState manages team & pets)
+            if busy and (curWorld == "xmas:wildlife_tour" or curWorld == "xmas:furniture_frenzy" or curWorld == "xmas:prophunt") then return end
             local list = getTargets()
             if #list == 0 then
                 M.status = LP.Character and "equipping pet..." or ("spawning (" .. tostring(CD.get("team")) .. ")...")
@@ -3077,7 +4006,7 @@ spawnManaged(function()
                 return
             end
 
-            if not busy then XmasMod.tick() end
+            if not busy and not XmasMod.isPlaying() then XmasMod.tick() end
 
             local now = os.clock()
             for sid, info in pairs(activeTargets) do
@@ -3099,11 +4028,11 @@ spawnManaged(function()
 
             -- LANE A: parallel per-target remote/furniture/instant workers (synchronous furniture reservation!)
             local worldMoving = busy and curWorld and (
-                curWorld == "xmas:rink" or curWorld == "xmas:wildlife_tour" or curWorld == "lure:lightning bait" or curWorld:find("xmas:mm:", 1, true)
+                curWorld == "xmas:rink" or curWorld == "xmas:wildlife_tour" or curWorld == "xmas:furniture_frenzy" or curWorld == "xmas:prophunt" or curWorld == "lure:lightning bait" or curWorld:find("xmas:mm:", 1, true)
                 or curWorld:find(":ride", 1, true) or curWorld:find(":walk", 1, true) or curWorld:find(":play", 1, true)
                 or curWorld:find(":camping", 1, true) or curWorld:find(":beach_party", 1, true) or curWorld:find(":bored", 1, true)
             )
-            local wtActive = busy and curWorld == "xmas:wildlife_tour"
+            local wtActive = busy and (curWorld == "xmas:wildlife_tour" or curWorld == "xmas:furniture_frenzy" or curWorld == "xmas:prophunt")
             for idx, t in ipairs(list) do
                 if not wtActive and not activeTargets[t.slotId] and perT[idx] and not (worldMoving and t.who == "pet") then
                     local bestA, bestR, bestFurnU
@@ -3421,6 +4350,22 @@ G.__potsFarmStop = function()
             if wtc then wtc.init = G.__wtRealInit end
             local wto = require(RS.SharedModules.ContentPacks.Winter2026.Game.WildlifeTour.WildlifeTourTestOverrides)
             if wto and wto.set_aim then wto.set_aim(nil) end
+        end)
+    end
+    if G.__ffRealInit then
+        asGame(function()
+            local ffc = require(RS.SharedModules.ContentPacks.Winter2026.Game.FurnitureFrenzy.FurnitureFrenzyClient)
+            if ffc then ffc.init = G.__ffRealInit end
+        end)
+    end
+    if G.__phRealInit then
+        asGame(function()
+            local phDir = RS.SharedModules.ContentPacks:FindFirstChild("Prophunt2026")
+            local phc = phDir and phDir:FindFirstChild("Game") and phDir.Game:FindFirstChild("PropHuntClient")
+            if phc then
+                local mod = require(phc)
+                if mod then mod.init = G.__phRealInit end
+            end
         end)
     end
     if G.__migRealDisplay then
