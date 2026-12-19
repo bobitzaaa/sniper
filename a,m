@@ -1348,8 +1348,15 @@ local MYSTERY_PICK = {
     bored = 4, camping = 4, beach_party = 4,
 }
 
+local lastHouseSubAt = 0
 local function activateHouseFurn(kind, w, who, reservedU)
     if houseFurnCachedAt == 0 then scanHouseFurnCache() end
+    local hiNow = CD.get("house_interior")
+    if (type(hiNow) ~= "table" or hiNow.player ~= LP) and os.clock() - lastHouseSubAt > 25 then
+        lastHouseSubAt = os.clock()
+        asGame(function() R.get("HousingAPI/SubscribeToHouse"):FireServer(LP) end)
+        task.wait(0.35)
+    end
     local list = houseFurnCache[kind]
     if not list or #list == 0 then
         if reservedU then furnInUse[reservedU] = nil end
@@ -1683,6 +1690,11 @@ local function runNeed(t, pick, isRemote, reservedU)
         else
             parkOnPlatform("__PotsVoidPlat", VOID_POS)
             local lw = livePetWrapper(w.pet_unique) or w
+            local twP = os.clock()
+            while alive() and (not lw or not lw.char or not lw.char:FindFirstChild("HumanoidRootPart")) and os.clock() - twP < 3.0 do
+                task.wait(0.2)
+                lw = livePetWrapper(w.pet_unique) or w
+            end
             withTimeout(8, function() return R.get("ToolAPI/Equip"):InvokeServer(stroller.unique, { chars_to_sit = { lw } }) end)
             task.wait(0.8)
             pcall(function()
@@ -1835,6 +1847,20 @@ local function runNeed(t, pick, isRemote, reservedU)
                             if not e.verified and e._fails >= 2 then
                                 e._fails = 0
                                 e.useBlock = (e.useBlock == "Seat1") and "UseBlock" or "Seat1"
+                            elseif e.verified and e._fails >= 3 and os.clock() - lastHouseSubAt > 30 then
+                                e._fails = 0
+                                lastHouseSubAt = os.clock()
+                                log("furn", "3x 0%% fails on %s -> re-subscribing house", tostring(e.id))
+                                asGame(function()
+                                    local unsub = R.get("HousingAPI/UnsubscribeFromHouse")
+                                    if unsub then
+                                        pcall(function()
+                                            if unsub:IsA("RemoteFunction") then unsub:InvokeServer(LP) else unsub:FireServer(LP) end
+                                        end)
+                                    end
+                                    task.wait(0.25)
+                                    R.get("HousingAPI/SubscribeToHouse"):FireServer(LP)
+                                end)
                             end
                             break
                         end
@@ -2196,18 +2222,34 @@ local XmasMod = (function()
     -- Unstick InteriorsM if a background respawn/housing enter_core_async deadlocked IM.entering = true
     local function unstickIM()
         pcall(function()
-            if IM and IM.entering and debug and debug.getupvalues and type(IM.enter) == "function" then
+            if IM and IM.entering then
                 local sem, stuckTh
-                for _, v in ipairs(debug.getupvalues(IM.enter)) do
-                    if type(v) == "table" and type(v.queue) == "table" and v.running ~= nil then sem = v
-                    elseif typeof(v) == "thread" and coroutine.status(v) == "suspended" then stuckTh = v end
+                if debug and debug.getupvalues and type(IM.enter) == "function" then
+                    for _, v in ipairs(debug.getupvalues(IM.enter)) do
+                        if type(v) == "table" and type(v.queue) == "table" and v.running ~= nil then sem = v
+                        elseif typeof(v) == "thread" and coroutine.status(v) == "suspended" then stuckTh = v end
+                    end
                 end
                 if sem and #sem.queue > 0 then table.clear(sem.queue) end
                 if stuckTh then
                     log("xmas", "unsticking deadlocked InteriorsM.enter coroutine")
                     pcall(task.cancel, stuckTh)
-                    task.wait(0.45)
+                    task.wait(0.55)
                 end
+                -- Guarantee semaphore & IM.entering are fully released even if enter's outer thread died or debug.getupvalues missed stuckTh!
+                if IM.entering then
+                    pcall(function() IM.entering = false end)
+                end
+                if sem then
+                    if type(sem.signal) == "function" then pcall(sem.signal, sem) end
+                    if sem.running then pcall(function() sem.running = false end) end
+                end
+                asGame(function()
+                    local okIE, IE = pcall(Fsys, "InteractionsEngine")
+                    if okIE and IE and type(IE.enable) == "function" then pcall(IE.enable, IE, "entering_interior") end
+                end)
+                local r = hrp()
+                if r and r.Anchored then pcall(function() r.Anchored = false end) end
             end
             if not activeWT and not activeFF and not activePH then
                 local okMP, MP = asGame(require, RS.new.modules.Minigame.MinigameParticipation)
@@ -2412,9 +2454,14 @@ local XmasMod = (function()
             Opt.setFps(15)
 
             local waitLimit = math.clamp((startsAt - WTLiveOps.now()) + 45, 35, 90)
-            local tWait, lastLocAt = os.clock(), os.clock()
+            local tWait, lastLocAt, retriedIM = os.clock(), os.clock(), false
             while alive() and not activeWT and os.clock() - tWait < waitLimit do
-                if os.clock() - lastLocAt >= 5 then
+                if not retriedIM and WTLiveOps.now() > startsAt + 8 then
+                    retriedIM = true
+                    unstickIM()
+                    setServerLoc("WinterWildernessInterior", nil, nil)
+                    parkOnPlatform("__PotsVoidPlat", jcPos + Vector3.new(0, 1, 0))
+                elseif os.clock() - lastLocAt >= 5 then
                     lastLocAt = os.clock()
                     setServerLoc("WinterWildernessInterior", nil, nil)
                 end
@@ -2497,10 +2544,10 @@ local XmasMod = (function()
                 task.wait(0.2)
             end
 
-            -- Wait briefly for MinigameRuntimeClient's automatic ride exit & IM.enter_smooth settlement
+            -- Wait for MinigameRuntimeClient's automatic ride exit & IM.enter_smooth settlement
             restoreWildernessOccupants()
             local tExit = os.clock()
-            while alive() and os.clock() - tExit < 12 do
+            while alive() and os.clock() - tExit < 18 do
                 local loc = IM.get_current_location()
                 if (not loc or loc.destination_id ~= "WildlifeTourInterior") and not IM.entering then break end
                 task.wait(0.5)
@@ -2526,12 +2573,14 @@ local XmasMod = (function()
                 end)
             end
             setServerLoc("MainMap", nil, "Winter26")
-            pcall(function()
-                local inter = workspace:FindFirstChild("Interiors")
-                local wwi = inter and inter:FindFirstChild("WinterWildernessInterior")
-                if wwi then wwi:Destroy() end
-            end)
-            restoreWildernessOccupants()
+            if not IM.entering then
+                pcall(function()
+                    local inter = workspace:FindFirstChild("Interiors")
+                    local wwi = inter and inter:FindFirstChild("WinterWildernessInterior")
+                    if wwi then wwi:Destroy() end
+                end)
+                restoreWildernessOccupants()
+            end
             -- Belt-and-suspenders: if MinigameRuntimeClient's exit WinterWildernessInterior finishes late, free its 3k descendants once IM is idle
             task.delay(8, function()
                 if not alive() or (busy and curWorld == "xmas:wildlife_tour") or IM.entering then return end
@@ -2612,9 +2661,14 @@ local XmasMod = (function()
             Opt.setFps(15)
 
             local waitLimit = math.clamp((startsAt - WTLiveOps.now()) + 45, 35, 90)
-            local tWait, lastLocAt = os.clock(), os.clock()
+            local tWait, lastLocAt, retriedIM = os.clock(), os.clock(), false
             while alive() and not activeFF and os.clock() - tWait < waitLimit do
-                if os.clock() - lastLocAt >= 5 then
+                if not retriedIM and WTLiveOps.now() > startsAt + 8 then
+                    retriedIM = true
+                    unstickIM()
+                    setServerLoc("CandyShoppeInterior", nil, nil)
+                    parkOnPlatform("__PotsVoidPlat", jcPos + Vector3.new(0, 1, 0))
+                elseif os.clock() - lastLocAt >= 5 then
                     lastLocAt = os.clock()
                     setServerLoc("CandyShoppeInterior", nil, nil)
                 end
@@ -2747,7 +2801,7 @@ local XmasMod = (function()
             -- Wait cleanly for MinigameRuntimeClient automatic exit & reward payout settlement
             restoreCandyShoppeOccupants()
             local tExit = os.clock()
-            while alive() and os.clock() - tExit < 12 do
+            while alive() and os.clock() - tExit < 18 do
                 local loc = IM.get_current_location()
                 if (not loc or loc.destination_id ~= "FurnitureFrenzyInterior") and not IM.entering then break end
                 task.wait(0.5)
@@ -2767,12 +2821,14 @@ local XmasMod = (function()
                 end)
             end
             setServerLoc("MainMap", nil, "Winter26")
-            pcall(function()
-                local inter = workspace:FindFirstChild("Interiors")
-                local csi = inter and inter:FindFirstChild("CandyShoppeInterior")
-                if csi then csi:Destroy() end
-            end)
-            restoreCandyShoppeOccupants()
+            if not IM.entering then
+                pcall(function()
+                    local inter = workspace:FindFirstChild("Interiors")
+                    local csi = inter and inter:FindFirstChild("CandyShoppeInterior")
+                    if csi then csi:Destroy() end
+                end)
+                restoreCandyShoppeOccupants()
+            end
             task.delay(8, function()
                 if not alive() or (busy and curWorld == "xmas:furniture_frenzy") or IM.entering then return end
                 local loc = IM.get_current_location()
@@ -2856,9 +2912,14 @@ local XmasMod = (function()
             Opt.setFps(15)
 
             local waitLimit = math.clamp((startsAt - WTLiveOps.now()) + 45, 35, 90)
-            local tWait, lastLocAt = os.clock(), os.clock()
+            local tWait, lastLocAt, retriedIM = os.clock(), os.clock(), false
             while alive() and not activePH and os.clock() - tWait < waitLimit do
-                if os.clock() - lastLocAt >= 5 then
+                if not retriedIM and WTLiveOps.now() > startsAt + 8 then
+                    retriedIM = true
+                    unstickIM()
+                    setServerLoc("Christmas2026ToyShop", nil, nil)
+                    parkOnPlatform("__PotsVoidPlat", jcPos + Vector3.new(0, 1, 0))
+                elseif os.clock() - lastLocAt >= 5 then
                     lastLocAt = os.clock()
                     setServerLoc("Christmas2026ToyShop", nil, nil)
                 end
@@ -3123,7 +3184,7 @@ local XmasMod = (function()
 
             restoreToyShopOccupants()
             local tExit = os.clock()
-            while alive() and os.clock() - tExit < 12 do
+            while alive() and os.clock() - tExit < 18 do
                 local loc = IM.get_current_location()
                 if (not loc or not tostring(loc.destination_id):find("ProphuntInterior", 1, true)) and not IM.entering then break end
                 task.wait(0.5)
@@ -3144,12 +3205,14 @@ local XmasMod = (function()
                 end)
             end
             setServerLoc("MainMap", nil, "Winter26")
-            pcall(function()
-                local inter = workspace:FindFirstChild("Interiors")
-                local tsi = inter and inter:FindFirstChild("Christmas2026ToyShop")
-                if tsi then tsi:Destroy() end
-            end)
-            restoreToyShopOccupants()
+            if not IM.entering then
+                pcall(function()
+                    local inter = workspace:FindFirstChild("Interiors")
+                    local tsi = inter and inter:FindFirstChild("Christmas2026ToyShop")
+                    if tsi then tsi:Destroy() end
+                end)
+                restoreToyShopOccupants()
+            end
             task.delay(8, function()
                 if not alive() or (busy and curWorld == "xmas:prophunt") or IM.entering then return end
                 local loc = IM.get_current_location()
@@ -3207,7 +3270,7 @@ local XmasMod = (function()
             send("finished", {})
         end,
         reindeer_dragon = function(send, _pos, d, cf)
-            -- Event-driven handshake so slow phones never race mount -> equipped -> ride -> riding -> spawn_path
+            -- Event-driven handshake + exact CloudValues pickup count (server rejects spawn_path if count > floor(max_reward/reward_per_pickup)!)
             local gotEquipped, gotRiding = false, false
             local mConn = MMNet.Message:on_client_event(function(msg)
                 if type(msg) == "table" and msg.session_id == d.session_id then
@@ -3216,19 +3279,28 @@ local XmasMod = (function()
                 end
             end)
             pcall(function()
+                local count = 10
+                pcall(function()
+                    local okCV, CV = asGame(Fsys, "CloudValues")
+                    if okCV and CV and type(CV.getValue) == "function" then
+                        local okT, rd = asGame(CV.getValue, CV, "winter_2026_micro_moments", "reindeer_dragon")
+                        if okT and type(rd) == "table" and tonumber(rd.max_reward) and tonumber(rd.reward_per_pickup) and rd.reward_per_pickup > 0 then
+                            count = math.max(1, math.floor(rd.max_reward / rd.reward_per_pickup))
+                        end
+                    end
+                end)
                 send("mount", { cframe = cf })
                 local t0 = os.clock()
                 while alive() and not gotEquipped and os.clock() - t0 < 4.0 do task.wait(0.08) end
                 send("ride")
                 t0 = os.clock()
                 while alive() and not gotRiding and os.clock() - t0 < 4.0 do task.wait(0.08) end
-                local count = 50
                 send("spawn_path", { count = count })
                 task.wait(0.25)
                 for i = 1, count do
                     if not alive() then break end
                     send("pickup", { group = "path", index = i })
-                    if i % 10 == 0 then task.wait(0.65) else task.wait(0.06) end
+                    if i % 10 == 0 then task.wait(0.65) else task.wait(0.07) end
                 end
                 task.wait(0.5)
             end)
@@ -3381,26 +3453,27 @@ local XmasMod = (function()
         Opt.setFps(15)
         Opt.setStream(300)
         local gbStart = readGB()
+        local function safeStream(pos, sec)
+            withTimeout(sec or 6, function() LP:RequestStreamAroundAsync(pos, math.max(2, (sec or 6) - 1)) end)
+        end
         local okR, done, why = pcall(function()
-            local r = hrp()
-            if r then
-                r.Anchored = false
-                r.CFrame = CFrame.new(RINK_POS + Vector3.new(0, 6, 0))
-                pcall(function() LP:RequestStreamAroundAsync(RINK_POS, 10) end)
-            end
+            -- ALWAYS park on a solid platform BEFORE RequestStreamAroundAsync (Opt.purgeMainMap deletes IceSkatingRink floor -> avoids void-fall death & 300s hang!)
+            parkOnPlatform("__PotsVoidPlat", RINK_POS + Vector3.new(0, 2, 0))
+            safeStream(RINK_POS, 7)
             local root, t0 = rinkRoot(), os.clock()
             while not root and alive() and os.clock() - t0 < 12 do task.wait(0.5); root = rinkRoot() end
             if not root then return false, "no ice rink streamed" end
             local nav = root:FindFirstChild("GingerbreadCollectionNavPart", true)
-            if nav and r then
-                r.CFrame = CFrame.new(nav.Position + Vector3.new(0, 4, 0))
-                pcall(function() LP:RequestStreamAroundAsync(nav.Position, 10) end)
+            if nav then
+                parkOnPlatform("__PotsVoidPlat", nav.Position)
+                safeStream(nav.Position, 7)
             end
             -- Multi-point rink streaming so low-RAM iPhones stream all ~160 markers (not just ~60 near nav!)
             for _, off in ipairs({ Vector3.new(-70, 0, -110), Vector3.new(70, 0, -110), Vector3.new(0, 0, -180) }) do
-                pcall(function() LP:RequestStreamAroundAsync(RINK_POS + off, 6) end)
+                safeStream(RINK_POS + off, 5)
             end
             local markers = root:WaitForChild("GingerbreadMarkers", 10)
+            local r = hrp()
             t0 = os.clock()
             while markers and #markers:GetChildren() < 150 and os.clock() - t0 < 12 do task.wait(0.5) end
             local interior = root.Parent.Name
@@ -3726,7 +3799,15 @@ local XmasMod = (function()
                 setBusy(true, "xmas:rink")
                 log("xmas", "rink cycle %s: sweeping", tostring(cyc))
                 spawnManaged(function()
-                    local done, why = rinkSweep()
+                    local okT, done, why = withTimeout(110, rinkSweep)
+                    if not okT then
+                        done, why = false, tostring(done)
+                        Opt.restoreStream()
+                        Opt.restoreFps()
+                        local rp = workspace:FindFirstChild("__PotsRinkPlat")
+                        if rp then pcall(function() rp:Destroy() end) end
+                        if CONFIG.voidIdle then parkOnPlatform("__PotsVoidPlat", VOID_POS) end
+                    end
                     if done then
                         X.sweepDoneAt = os.clock()
                         X.rinkFails = 0
